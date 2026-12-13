@@ -12,6 +12,7 @@ use std::{
 
 use data_encoding::{DecodeError, DecodeKind, HEXLOWER_PERMISSIVE};
 use flub::Error;
+use http::HeaderValue;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use misstep::Report;
 use netrc::{Error as NetrcError, Netrc};
@@ -353,6 +354,18 @@ mod tests {
     assert!(!cfg.fallback_cache.enabled);
     assert_eq!(cfg.fallback_cache.upstream.url, "https://cache.nixos.org");
     cfg.validate()?;
+    Ok(())
+  }
+
+  #[test]
+  fn parses_user_agent() -> Result<(), TomlError> {
+    let cfg: Config =
+      toml::from_str("[server]\nuser_agent = 'my-cache/1 (test)'")?;
+    assert_eq!(cfg.server.user_agent, "my-cache/1 (test)");
+    for invalid in ["", "   ", "agent\\r\\nX-Test: injected"] {
+      let input = format!("[server]\nuser_agent = \"{invalid}\"");
+      assert!(toml::from_str::<Config>(&input).is_err());
+    }
     Ok(())
   }
 
@@ -1060,11 +1073,33 @@ where
   raw.parse().map(Some).map_err(de::Error::custom)
 }
 
+/// User-Agent sent to upstream caches when `server.user_agent` is unset.
+pub const DEFAULT_USER_AGENT: HeaderValue = HeaderValue::from_static(concat!(
+  "ncro/",
+  env!("CARGO_PKG_VERSION"),
+  " (+",
+  env!("CARGO_PKG_REPOSITORY"),
+  ")"
+));
+
+fn deserialize_user_agent<'de, D: Deserializer<'de>>(
+  deserializer: D,
+) -> Result<HeaderValue, D::Error> {
+  let value = String::deserialize(deserializer)?;
+  if value.trim().is_empty() {
+    return Err(de::Error::custom("user_agent must not be blank"));
+  }
+  value.parse().map_err(de::Error::custom)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
   #[serde(deserialize_with = "deserialize_listen")]
   pub listen:          Option<ListenAddr>,
+  /// User-Agent sent to HTTP and S3 caches, including health probes.
+  #[serde(deserialize_with = "deserialize_user_agent")]
+  pub user_agent:      HeaderValue,
   pub cache_priority:  i32,
   /// Value advertised as `WantMassQuery` in `/nix-cache-info`. When `true`,
   /// Nix may issue bulk `.narinfo` queries against this cache; disable it to
@@ -1078,6 +1113,7 @@ impl Default for ServerConfig {
   fn default() -> Self {
     Self {
       listen:          Some(ListenAddr::Localhost(8080)),
+      user_agent:      DEFAULT_USER_AGENT,
       cache_priority:  30,
       want_mass_query: true,
       read_timeout:    HumanDuration(Duration::from_secs(30)),

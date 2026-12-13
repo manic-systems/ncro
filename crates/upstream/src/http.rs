@@ -8,22 +8,11 @@ use reqwest::{ClientBuilder, Method, StatusCode, header::HeaderMap};
 use crate::BackendError;
 
 const MAX_CLIENT_AGE: Duration = Duration::from_mins(1);
-const USER_AGENT: &str = concat!(
-  "ncro/",
-  env!("CARGO_PKG_VERSION"),
-  " (+",
-  env!("CARGO_PKG_REPOSITORY"),
-  ")"
-);
-
-pub fn client_builder() -> ClientBuilder {
-  reqwest::Client::builder().user_agent(USER_AGENT)
-}
 
 /// A reqwest client rebuilt every [`MAX_CLIENT_AGE`].
 #[derive(Clone)]
 pub struct RotatingClient {
-  build:   fn() -> ClientBuilder,
+  build:   Arc<dyn Fn() -> ClientBuilder + Send + Sync>,
   current: Arc<Mutex<Built>>,
 }
 
@@ -33,10 +22,12 @@ struct Built {
 }
 
 impl RotatingClient {
-  pub fn new(build: fn() -> ClientBuilder) -> reqwest::Result<Self> {
+  pub fn new(
+    build: impl Fn() -> ClientBuilder + Send + Sync + 'static,
+  ) -> reqwest::Result<Self> {
     let client = build().build()?;
     Ok(Self {
-      build,
+      build:   Arc::new(build),
       current: Arc::new(Mutex::new(Built {
         at: Instant::now(),
         client,

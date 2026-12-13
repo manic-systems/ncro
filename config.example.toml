@@ -2,6 +2,8 @@
 listen        = "localhost:8080"
 read_timeout  = "30s"
 write_timeout = "30s"
+# Override ncro/<version> (+<repository URL>) for HTTP and S3 cache requests.
+# user_agent = "my-cache/1.0"
 # Advertised to Nix in /nix-cache-info. `cache_priority` sets `Priority` (lower
 # is preferred by Nix on ties); `want_mass_query` sets `WantMassQuery` (allow
 # bulk .narinfo queries).

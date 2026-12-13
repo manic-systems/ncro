@@ -35,6 +35,7 @@ ed25519-compact    = { version = "2.6.0", default-features = false, features = [
 flub               = "0.1.0"
 futures-util       = "0.3.34"
 getrandom          = "0.4.2"
+http               = "1.4.0"
 jiff               = { version = "1.0.0", default-features = false, features = [ "std" ] }
 libc               = "0.2.186"
 log                = "0.4.34"

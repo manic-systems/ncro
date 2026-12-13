@@ -194,6 +194,9 @@ without starting the server.
 listen = "localhost:8080"
 read_timeout = "30s"
 write_timeout = "30s"
+# Override the User-Agent sent to HTTP and S3 caches, including probes.
+# Defaults to ncro/<version> (+<repository URL>). Blank values are rejected.
+# user_agent = "my-cache/1.0"
 cache_priority = 30    # advertised as Priority in /nix-cache-info (lower = preferred)
 want_mass_query = true # advertised as WantMassQuery; false discourages bulk .narinfo queries
 

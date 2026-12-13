@@ -33,7 +33,7 @@ use ncro_config::S3Config;
 use reqwest::{
   Method,
   StatusCode,
-  header::{HeaderMap, RANGE},
+  header::{HeaderMap, HeaderValue, RANGE},
 };
 use tokio::{
   sync::{Mutex, OnceCell},
@@ -42,7 +42,7 @@ use tokio::{
 
 use crate::{
   BackendError,
-  http::{self, RotatingClient},
+  http::RotatingClient,
   s3::aws_http::ReqwestHttpClient,
 };
 
@@ -57,9 +57,10 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// An S3 bucket, reached with SigV4-signed requests over reqwest.
 pub struct S3Backend {
-  url:    String,
-  config: S3Config,
-  client: OnceCell<Client>,
+  url:        String,
+  config:     S3Config,
+  user_agent: HeaderValue,
+  client:     OnceCell<Client>,
 }
 
 struct Client {
@@ -94,10 +95,15 @@ impl Client {
 }
 
 impl S3Backend {
-  pub(crate) const fn new(url: String, config: S3Config) -> Self {
+  pub(crate) const fn new(
+    url: String,
+    config: S3Config,
+    user_agent: HeaderValue,
+  ) -> Self {
     Self {
       url,
       config,
+      user_agent,
       client: OnceCell::const_new(),
     }
   }
@@ -204,8 +210,11 @@ impl S3Backend {
       .client
       .get_or_try_init(|| {
         async {
-          let http = RotatingClient::new(|| {
-            http::client_builder().connect_timeout(CONNECT_TIMEOUT)
+          let user_agent = self.user_agent.clone();
+          let http = RotatingClient::new(move || {
+            reqwest::Client::builder()
+              .user_agent(user_agent.clone())
+              .connect_timeout(CONNECT_TIMEOUT)
           })
           .map_err(|source| {
             BackendError::HttpClient {
