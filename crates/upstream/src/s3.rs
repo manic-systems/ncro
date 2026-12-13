@@ -42,7 +42,7 @@ use tokio::{
 
 use crate::{
   BackendError,
-  http::RotatingClient,
+  http::{self, RotatingClient},
   s3::aws_http::ReqwestHttpClient,
 };
 
@@ -205,7 +205,7 @@ impl S3Backend {
       .get_or_try_init(|| {
         async {
           let http = RotatingClient::new(|| {
-            reqwest::Client::builder().connect_timeout(CONNECT_TIMEOUT)
+            http::client_builder().connect_timeout(CONNECT_TIMEOUT)
           })
           .map_err(|source| {
             BackendError::HttpClient {

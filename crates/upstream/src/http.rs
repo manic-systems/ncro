@@ -8,6 +8,17 @@ use reqwest::{ClientBuilder, Method, StatusCode, header::HeaderMap};
 use crate::BackendError;
 
 const MAX_CLIENT_AGE: Duration = Duration::from_mins(1);
+const USER_AGENT: &str = concat!(
+  "ncro/",
+  env!("CARGO_PKG_VERSION"),
+  " (+",
+  env!("CARGO_PKG_REPOSITORY"),
+  ")"
+);
+
+pub fn client_builder() -> ClientBuilder {
+  reqwest::Client::builder().user_agent(USER_AGENT)
+}
 
 /// A reqwest client rebuilt every [`MAX_CLIENT_AGE`].
 #[derive(Clone)]
