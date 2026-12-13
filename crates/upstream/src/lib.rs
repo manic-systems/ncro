@@ -138,7 +138,7 @@ impl Upstreams {
 
     Ok(Self {
       backends: Arc::default(),
-      http:     RotatingClient::new(reqwest::Client::builder)?,
+      http:     RotatingClient::new(http::client_builder)?,
     })
   }
 
