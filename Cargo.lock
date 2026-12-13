@@ -1513,6 +1513,7 @@ version = "2.4.0"
 dependencies = [
  "data-encoding",
  "flub",
+ "http",
  "jiff",
  "misstep",
  "rust-netrc",

@@ -353,7 +353,7 @@ async fn serve(config: Option<&Path>) -> misstep::Result<()> {
     cfg.cache.slow_statement_threshold.0,
   )
   .await?;
-  let upstreams = Upstreams::new()?;
+  let upstreams = Upstreams::with_user_agent(cfg.server.user_agent)?;
   for upstream in &cfg.upstreams {
     upstreams.register(upstream);
   }

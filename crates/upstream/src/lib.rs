@@ -11,8 +11,12 @@ use aws_sigv4::http_request::SigningError;
 use bytes::Bytes;
 use dashmap::DashMap;
 use flub::Error;
-use ncro_config::{Location, UpstreamConfig};
-use reqwest::{Method, StatusCode, header::HeaderMap};
+use ncro_config::{DEFAULT_USER_AGENT, Location, UpstreamConfig};
+use reqwest::{
+  Method,
+  StatusCode,
+  header::{HeaderMap, HeaderValue},
+};
 use rustls::crypto::ring;
 
 use crate::{
@@ -125,8 +129,9 @@ impl Backend {
 /// server so each upstream's clients and credentials exist once.
 #[derive(Clone)]
 pub struct Upstreams {
-  backends: Arc<DashMap<String, Arc<Backend>>>,
-  http:     RotatingClient,
+  backends:   Arc<DashMap<String, Arc<Backend>>>,
+  http:       RotatingClient,
+  user_agent: HeaderValue,
 }
 
 impl Upstreams {
@@ -134,11 +139,24 @@ impl Upstreams {
   ///
   /// Fails when the shared HTTP client can't be built.
   pub fn new() -> Result<Self, reqwest::Error> {
+    Self::with_user_agent(DEFAULT_USER_AGENT)
+  }
+
+  /// Sets the User-Agent for all upstream cache requests.
+  ///
+  /// # Errors
+  ///
+  /// Fails when the shared HTTP client can't be built.
+  pub fn with_user_agent(user_agent: HeaderValue) -> reqwest::Result<Self> {
     let _ = ring::default_provider().install_default();
+    let http_agent = user_agent.clone();
 
     Ok(Self {
       backends: Arc::default(),
-      http:     RotatingClient::new(http::client_builder)?,
+      http: RotatingClient::new(move || {
+        reqwest::Client::builder().user_agent(http_agent.clone())
+      })?,
+      user_agent,
     })
   }
 
@@ -156,6 +174,7 @@ impl Upstreams {
         Backend::S3(Box::new(S3Backend::new(
           upstream.url.clone(),
           config.clone(),
+          self.user_agent.clone(),
         )))
       },
     };

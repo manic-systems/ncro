@@ -10,6 +10,7 @@ repository.workspace  = true
 [dependencies]
 data-encoding.workspace = true
 flub.workspace          = true
+http.workspace          = true
 jiff.workspace          = true
 misstep.workspace       = true
 rust-netrc.workspace    = true

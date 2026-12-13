@@ -119,6 +119,8 @@ jobs:
             check: s3
           - name: Netrc Test
             check: netrc
+          - name: User-Agent Test
+            check: user-agent
           - name: Socket Activation Test
             check: socket-activation
           - name: Multi-Instance Test
