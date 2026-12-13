@@ -70,7 +70,7 @@ in
     '';
 
     meta = {
-      homepage = "https://github.com/feel-co/ncro";
+      homepage = "https://github.com/manic-systems/ncro";
       license = lib.licenses.eupl12;
       mainProgram = "ncro";
       maintainers = with lib.maintainers; [NotAShelf];

@@ -13,7 +13,7 @@ as a flake input if you are on NixOS or nix-darwin.
 ```nix
 {
   # Add ncro to your inputs like so:
-  inputs.ncro.url = "github:feel-co/ncro";
+  inputs.ncro.url = "github:manic-systems/ncro";
 
   outputs = { /* ... */ };
 }
@@ -39,12 +39,12 @@ time with `nix run`.
 
 ```sh
 # Run directly from the git repository; will be garbage collected
-$ nix run github:feel-co/ncro  # start the ncro service
+$ nix run github:manic-systems/ncro  # start the ncro service
 ```
 
 ### Without Nix
 
-[GitHub Releases]: https://github.com/feel-co/ncro/releases
+[GitHub Releases]: https://github.com/manic-systems/ncro/releases
 
 You can also install ncro on any of your systems _without_ using Nix. New
 releases are made when a version gets tagged, and are available under
@@ -62,7 +62,7 @@ releases are made when a version gets tagged, and are available under
   ```
 
 Additionally, you may get ncro from source via `cargo install` using
-`cargo install --git https://github.com/feel-co/ncro --locked` or you may check
+`cargo install --git https://github.com/manic-systems/ncro --locked` or you may check
 out to the repository, and use Cargo to build it. You'll need Rust 1.95 or
 above. Most distributions should package this version already. You may, of
 course, prefer to package the built releases if you'd like.

@@ -5,10 +5,10 @@ resolver = "3"
 [workspace.package]
 description  = "Nix Cache Route Optimizer"
 edition      = "2024"
-homepage     = "https://github.com/feel-co/ncro"
+homepage     = "https://github.com/manic-systems/ncro"
 license      = "EUPL-1.2"
 readme       = "./README.md"
-repository   = "https://github.com/feel-co/ncro"
+repository   = "https://github.com/manic-systems/ncro"
 rust-version = "1.95.0"
 version      = "2.4.0"
 
