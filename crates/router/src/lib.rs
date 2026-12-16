@@ -201,12 +201,7 @@ struct RouterInner {
   race_timeout:             Duration,
   negative_ttl:             Duration,
   upstreams:                Upstreams,
-  narinfo_timeouts:         RwLock<HashMap<String, Duration>>,
-  upstream_keys:            RwLock<HashMap<String, Vec<String>>>,
-  upstream_filters:         RwLock<HashMap<String, Vec<FilterRule>>>,
-  upstream_nar_url_modes:   RwLock<HashMap<String, NarUrlMode>>,
-  /// Upstreams found by discovery are not registered and act as `Skip`.
-  upstream_on_unavailable:  RwLock<HashMap<String, OnUnavailable>>,
+  upstream_settings:        RwLock<HashMap<String, UpstreamSettings>>,
   inflight:                 DashMap<String, Arc<Mutex<()>>>,
   lru:                      TtlCache<Arc<ResolveResult>>,
   miss_lru:                 TtlCache<()>,
@@ -216,6 +211,29 @@ struct RouterInner {
   upstream_semaphores:      DashMap<(String, Hop), Arc<Semaphore>>,
   upstream_cooldown:        DashMap<String, Cooldown>,
   upstream_cooldown_window: Duration,
+}
+
+/// Per-upstream configuration. Unregistered upstreams (such as discovered
+/// peers) use [`Default`], which notably sets `on_unavailable = Skip`.
+#[derive(Debug, Clone)]
+struct UpstreamSettings {
+  public_keys:     Vec<String>,
+  filters:         Vec<FilterRule>,
+  nar_url_mode:    NarUrlMode,
+  narinfo_timeout: Option<Duration>,
+  on_unavailable:  OnUnavailable,
+}
+
+impl Default for UpstreamSettings {
+  fn default() -> Self {
+    Self {
+      public_keys:     Vec::new(),
+      filters:         Vec::new(),
+      nar_url_mode:    NarUrlMode::default(),
+      narinfo_timeout: None,
+      on_unavailable:  OnUnavailable::Skip,
+    }
+  }
 }
 
 /// Races skip an upstream while it has a cooldown entry. Only a successful
@@ -360,11 +378,7 @@ impl Router {
       race_timeout,
       negative_ttl,
       upstreams,
-      narinfo_timeouts: RwLock::new(HashMap::new()),
-      upstream_keys: RwLock::new(HashMap::new()),
-      upstream_filters: RwLock::new(HashMap::new()),
-      upstream_nar_url_modes: RwLock::new(HashMap::new()),
-      upstream_on_unavailable: RwLock::new(HashMap::new()),
+      upstream_settings: RwLock::new(HashMap::new()),
       inflight: DashMap::new(),
       lru: TtlCache::new(1024, route_ttl),
       miss_lru: TtlCache::new(32_768, tuning.in_memory_negative_ttl),
@@ -398,119 +412,71 @@ impl Router {
     &self,
     upstream: &(impl RouterUpstream + Sync + ?Sized),
   ) -> Result<(), UpstreamRegistrationError> {
-    let url = upstream.url().to_string();
-    self
-      .register_upstream_keys(
-        url.clone(),
-        upstream.public_key().to_string(),
-        upstream.public_keys().to_vec(),
-      )
-      .await?;
-    self
-      .register_upstream_filters(url.clone(), upstream.filters().to_vec())
-      .await;
-    self
-      .register_upstream_nar_url_mode(url.clone(), upstream.nar_url_mode())
-      .await;
-    self
-      .register_upstream_narinfo_timeout(
-        url.clone(),
-        upstream.narinfo_timeout(),
-      )
-      .await;
-    self
-      .register_upstream_on_unavailable(url, upstream.on_unavailable())
-      .await;
-    Ok(())
-  }
-
-  async fn register_upstream_on_unavailable(
-    &self,
-    url: String,
-    on_unavailable: OnUnavailable,
-  ) {
-    self
-      .inner
-      .upstream_on_unavailable
-      .write()
-      .await
-      .insert(url, on_unavailable);
-  }
-
-  /// # Errors
-  ///
-  /// Returns [`NarInfoError`] if any public key is not in valid
-  /// `name:base64` Nix format.
-  async fn register_upstream_keys(
-    &self,
-    url: String,
-    public_key: String,
-    public_keys: Vec<String>,
-  ) -> Result<(), NarInfoError> {
-    let keys = normalized_public_keys(public_key, public_keys);
-    for key in &keys {
+    let public_keys = normalized_public_keys(
+      upstream.public_key().to_string(),
+      upstream.public_keys().to_vec(),
+    );
+    for key in &public_keys {
       parse_public_key(key)?;
     }
-    let mut map = self.inner.upstream_keys.write().await;
-    if keys.is_empty() {
-      map.remove(&url);
-    } else {
-      map.insert(url, keys);
-    }
-    drop(map);
+    let settings = UpstreamSettings {
+      public_keys,
+      filters: upstream.filters().to_vec(),
+      nar_url_mode: upstream.nar_url_mode(),
+      narinfo_timeout: upstream.narinfo_timeout(),
+      on_unavailable: upstream.on_unavailable(),
+    };
+    self
+      .inner
+      .upstream_settings
+      .write()
+      .await
+      .insert(upstream.url().to_string(), settings);
     Ok(())
   }
 
-  pub(crate) async fn register_upstream_filters(
+  #[cfg(test)]
+  async fn register_upstream_filters(
     &self,
     url: String,
     filters: Vec<FilterRule>,
   ) {
-    let mut map = self.inner.upstream_filters.write().await;
-    if filters.is_empty() {
-      map.remove(&url);
-    } else {
-      map.insert(url, filters);
-    }
-  }
-
-  async fn register_upstream_nar_url_mode(
-    &self,
-    url: String,
-    mode: NarUrlMode,
-  ) {
-    // `Keep` has to be stored, not skipped, since absence means the default.
     self
       .inner
-      .upstream_nar_url_modes
+      .upstream_settings
       .write()
       .await
-      .insert(url, mode);
+      .entry(url)
+      .or_default()
+      .filters = filters;
   }
 
-  /// Overrides the race timeout for HEAD races and GET fetches against `url`.
-  async fn register_upstream_narinfo_timeout(
+  /// Reads `upstream`'s settings, or the defaults for an unregistered one.
+  async fn with_settings<T>(
     &self,
-    url: String,
-    timeout: Option<Duration>,
-  ) {
-    let mut map = self.inner.narinfo_timeouts.write().await;
-    if let Some(timeout) = timeout {
-      map.insert(url, timeout);
-    } else {
-      map.remove(&url);
+    upstream: &str,
+    read: impl FnOnce(&UpstreamSettings) -> T,
+  ) -> T {
+    let settings = self.inner.upstream_settings.read().await;
+    match settings.get(upstream) {
+      Some(found) => read(found),
+      None => read(&UpstreamSettings::default()),
     }
   }
 
-  /// Whether a miss may be answered although none of `unanswered` could be
-  /// asked: true when they all use `on_unavailable = "skip"`. Upstreams that
-  /// were never registered, such as discovered peers, count as `skip`.
+  /// Checks whether every URL in `unanswered` has `on_unavailable = "skip"`,
+  /// including unregistered upstreams such as discovered peers.
+  ///
+  /// # Returns
+  ///
+  /// `true` if all unanswered upstreams may be skipped on a miss.
   pub async fn all_skip_when_unavailable(&self, unanswered: &[String]) -> bool {
-    let modes = self.inner.upstream_on_unavailable.read().await;
+    let settings = self.inner.upstream_settings.read().await;
     unanswered.iter().all(|url| {
-      modes
+      settings
         .get(url)
-        .is_none_or(|mode| *mode == OnUnavailable::Skip)
+        .map_or(OnUnavailable::Skip, |s| s.on_unavailable)
+        == OnUnavailable::Skip
     })
   }
 
@@ -523,19 +489,19 @@ impl Router {
   /// The timeout for a narinfo-sized fetch from `upstream`.
   pub async fn narinfo_timeout(&self, upstream: &str) -> Duration {
     self
-      .inner
-      .narinfo_timeouts
-      .read()
+      .with_settings(upstream, |s| s.narinfo_timeout)
       .await
-      .get(upstream)
-      .copied()
       .unwrap_or(self.inner.race_timeout)
   }
 
   /// The keys `upstream`'s signatures must verify against, or [`None`] when it
   /// has none configured and is trusted as is.
   pub async fn public_keys(&self, upstream: &str) -> Option<Vec<String>> {
-    self.inner.upstream_keys.read().await.get(upstream).cloned()
+    self
+      .with_settings(upstream, |s| {
+        (!s.public_keys.is_empty()).then(|| s.public_keys.clone())
+      })
+      .await
   }
 
   /// Resolve through a last-resort fallback cache without using route cache,
@@ -896,16 +862,12 @@ impl Router {
     group: &[String],
     hop: Hop,
   ) -> GroupOutcome {
-    let timeouts = self.inner.narinfo_timeouts.read().await.clone();
     let mut handles = JoinSet::new();
     let mut pending = HashMap::with_capacity(group.len());
     for upstream in group {
       let path = format!("/{store_hash}.narinfo");
       let backend = self.inner.upstreams.get(upstream);
-      let timeout = timeouts
-        .get(upstream)
-        .copied()
-        .unwrap_or(self.inner.race_timeout);
+      let timeout = self.narinfo_timeout(upstream).await;
       let gate = self.upstream_gate(upstream, hop);
       let waited = Arc::new(AtomicBool::new(false));
       pending.insert(upstream.as_str(), Arc::clone(&waited));
@@ -1194,32 +1156,9 @@ impl Router {
     upstream: &str,
     narinfo: &NarInfo,
   ) -> bool {
-    let rules = {
-      let filters = self.inner.upstream_filters.read().await;
-      filters.get(upstream).cloned()
-    };
-    let Some(rules) = rules else {
-      return true;
-    };
-    if rules.is_empty() {
-      return true;
-    }
-
-    let has_allow = rules
-      .iter()
-      .any(|rule| matches!(rule.action, FilterAction::Allow));
-    let mut allow_matched = false;
-    for rule in &rules {
-      if !filter_rule_matches(rule, narinfo) {
-        continue;
-      }
-      match rule.action {
-        FilterAction::Deny => return false,
-        FilterAction::Allow => allow_matched = true,
-      }
-    }
-
-    !has_allow || allow_matched
+    self
+      .with_settings(upstream, |s| narinfo_passes_filters(&s.filters, narinfo))
+      .await
   }
 
   async fn cached_route_filter_check(
@@ -1229,13 +1168,7 @@ impl Router {
     narinfo_bytes: Option<&[u8]>,
     hop: Hop,
   ) -> CachedFilterCheck {
-    if !self
-      .inner
-      .upstream_filters
-      .read()
-      .await
-      .contains_key(upstream)
-    {
+    if self.with_settings(upstream, |s| s.filters.is_empty()).await {
       return CachedFilterCheck::Cached;
     }
     if let Some(bytes) = narinfo_bytes
@@ -1337,10 +1270,13 @@ impl Router {
       .ok_or(RouterError::NotFound)?
       .to_vec();
     let parsed = NarInfo::parse(body.as_slice())?;
-    if let Some(public_keys) =
-      self.inner.upstream_keys.read().await.get(upstream)
-      && !narinfo_verifies_any_key(&parsed, public_keys)
-    {
+    let trusted = self
+      .with_settings(upstream, |s| {
+        s.public_keys.is_empty()
+          || narinfo_verifies_any_key(&parsed, &s.public_keys)
+      })
+      .await;
+    if !trusted {
       tracing::warn!(
         upstream,
         store = store_hash,
@@ -1366,9 +1302,27 @@ impl Router {
   }
 
   async fn nar_url_mode(&self, upstream: &str) -> NarUrlMode {
-    let map = self.inner.upstream_nar_url_modes.read().await;
-    map.get(upstream).copied().unwrap_or_default()
+    self.with_settings(upstream, |s| s.nar_url_mode).await
   }
+}
+
+/// Deny rules reject a match. If any allow rules exist, at least one must
+/// match.
+fn narinfo_passes_filters(rules: &[FilterRule], narinfo: &NarInfo) -> bool {
+  let has_allow = rules
+    .iter()
+    .any(|rule| matches!(rule.action, FilterAction::Allow));
+  let mut allow_matched = false;
+  for rule in rules {
+    if !filter_rule_matches(rule, narinfo) {
+      continue;
+    }
+    match rule.action {
+      FilterAction::Deny => return false,
+      FilterAction::Allow => allow_matched = true,
+    }
+  }
+  !has_allow || allow_matched
 }
 
 fn normalized_public_keys(
@@ -2896,6 +2850,70 @@ mod tests {
       timed_resolve(&router, "hash1", &[dead.url.clone(), present.url.clone()])
         .await;
     assert_eq!(found.unwrap().url, present.url);
+  }
+
+  #[tokio::test]
+  async fn peer_lookups_decide_misses_but_never_remember_them() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      dead.config(TIMEOUT),
+    ])
+    .await;
+
+    let peer = router
+      .resolve("hash0", slice::from_ref(&missing.url), Hop::Peer)
+      .await;
+    assert!(matches!(peer, Err(RouterError::NotFound)));
+    assert!(!miss_remembered(&router, "hash0").await);
+
+    let unanswered = router
+      .resolve("hash1", &[missing.url.clone(), dead.url.clone()], Hop::Peer)
+      .await;
+    assert!(matches!(unanswered, Err(RouterError::UpstreamUnavailable)));
+
+    let requests = missing.requests();
+    let peer_of_peer = router
+      .resolve("hash2", slice::from_ref(&missing.url), Hop::PeerOfPeer)
+      .await;
+    assert!(matches!(peer_of_peer, Err(RouterError::NotFound)));
+    assert_eq!(
+      missing.requests(),
+      requests,
+      "a peer of a peer is not raced"
+    );
+  }
+
+  #[tokio::test]
+  async fn concurrent_lookups_of_an_unconfirmed_miss_ask_a_dead_skip_upstream_once()
+   {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let optional = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      skipped(optional.config(TIMEOUT)),
+    ])
+    .await;
+    let candidates = vec![missing.url.clone(), optional.url.clone()];
+
+    let start = Instant::now();
+    let mut lookups = JoinSet::new();
+    for _ in 0..4 {
+      let router = router.clone();
+      let candidates = candidates.clone();
+      lookups.spawn(async move {
+        router.resolve("hash0", &candidates, Hop::Client).await
+      });
+    }
+    while let Some(result) = lookups.join_next().await {
+      assert!(matches!(result.unwrap(), Err(RouterError::NotFound)));
+    }
+    let elapsed = start.elapsed();
+
+    assert_eq!(optional.requests(), 1);
+    assert!(elapsed < TIMEOUT * 2, "waiters took {elapsed:?}");
+    assert!(!miss_remembered(&router, "hash0").await);
   }
 
   #[tokio::test]
