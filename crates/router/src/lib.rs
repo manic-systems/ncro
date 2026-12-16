@@ -200,7 +200,8 @@ struct RouterInner {
   upstream_keys:            RwLock<HashMap<String, Vec<String>>>,
   upstream_filters:         RwLock<HashMap<String, Vec<FilterRule>>>,
   upstream_nar_url_modes:   RwLock<HashMap<String, NarUrlMode>>,
-  skip_when_unavailable:    RwLock<HashSet<String>>,
+  /// Upstreams found by discovery are not registered and act as `Skip`.
+  upstream_on_unavailable:  RwLock<HashMap<String, OnUnavailable>>,
   inflight:                 DashMap<String, Arc<Mutex<()>>>,
   lru:                      TtlCache<Arc<ResolveResult>>,
   miss_lru:                 TtlCache<()>,
@@ -319,7 +320,7 @@ impl Router {
         upstream_keys: RwLock::new(HashMap::new()),
         upstream_filters: RwLock::new(HashMap::new()),
         upstream_nar_url_modes: RwLock::new(HashMap::new()),
-        skip_when_unavailable: RwLock::new(HashSet::new()),
+        upstream_on_unavailable: RwLock::new(HashMap::new()),
         inflight: DashMap::new(),
         lru: TtlCache::new(1024, route_ttl),
         miss_lru: TtlCache::new(32_768, tuning.in_memory_negative_ttl),
@@ -363,13 +364,23 @@ impl Router {
         upstream.narinfo_timeout(),
       )
       .await;
-    let mut skipped = self.inner.skip_when_unavailable.write().await;
-    match upstream.on_unavailable() {
-      OnUnavailable::Skip => skipped.insert(url),
-      OnUnavailable::Fail => skipped.remove(&url),
-    };
-    drop(skipped);
+    self
+      .register_upstream_on_unavailable(url, upstream.on_unavailable())
+      .await;
     Ok(())
+  }
+
+  async fn register_upstream_on_unavailable(
+    &self,
+    url: String,
+    on_unavailable: OnUnavailable,
+  ) {
+    self
+      .inner
+      .upstream_on_unavailable
+      .write()
+      .await
+      .insert(url, on_unavailable);
   }
 
   /// # Errors
@@ -807,23 +818,25 @@ impl Router {
     unanswered: &[String],
     attempts: u32,
   ) -> Result<RaceOutcome, RouterError> {
-    let outcome = if unanswered.is_empty() {
-      Ok(RaceOutcome::NotFound { confirmed: true })
-    } else {
-      let skipped = self.inner.skip_when_unavailable.read().await;
-      if unanswered.iter().all(|url| skipped.contains(url)) {
-        Ok(RaceOutcome::NotFound { confirmed: false })
-      } else {
-        Err(RouterError::UpstreamUnavailable)
-      }
+    let modes = self.inner.upstream_on_unavailable.read().await;
+    let skipped = |url: &String| {
+      modes.get(url).copied().unwrap_or(OnUnavailable::Skip)
+        == OnUnavailable::Skip
     };
+    let (outcome, label) = if unanswered.is_empty() {
+      (Ok(RaceOutcome::NotFound { confirmed: true }), "not_found")
+    } else if unanswered.iter().all(skipped) {
+      (
+        Ok(RaceOutcome::NotFound { confirmed: false }),
+        "not_found_unconfirmed",
+      )
+    } else {
+      (Err(RouterError::UpstreamUnavailable), "unavailable")
+    };
+    drop(modes);
     ncro_metrics::get()
       .narinfo_upstream_attempts_per_resolve
-      .with_label_values(&[if outcome.is_ok() {
-        "not_found"
-      } else {
-        "unavailable"
-      }])
+      .with_label_values(&[label])
       .observe(f64::from(attempts));
     outcome
   }
@@ -2679,6 +2692,25 @@ mod tests {
     let (missed, _) =
       timed_resolve(&router, "hash1", slice::from_ref(&missing.url)).await;
     assert!(matches!(missed, Err(RouterError::NotFound)));
+  }
+
+  #[tokio::test]
+  async fn unanswered_discovered_upstream_does_not_block_not_found() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let discovered = spawn_mock(MockMode::Hang).await;
+    let router =
+      make_router_with_race_timeout(Duration::from_mins(1), TIMEOUT, &[
+        missing.config(TIMEOUT),
+      ])
+      .await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &[
+      missing.url.clone(),
+      discovered.url.clone(),
+    ])
+    .await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(!miss_remembered(&router, "hash0").await);
   }
 
   #[tokio::test]

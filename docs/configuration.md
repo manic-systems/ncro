@@ -124,7 +124,11 @@ that means for a miss:
   consulted, such as `cache.nixos.org`.
 - `"skip"`: the miss is decided by the other upstreams. Use it for optional
   sources such as a laptop that is often offline, and for upstreams that may be
-  gone for good.
+  gone for good. Upstreams found by [discovery](#discovery) always act as
+  `"skip"`.
+
+`on_unavailable` cannot be set on `fallback_cache`, which is only asked after
+the upstreams.
 
 The two answers mean different things to Nix. A 404 tells it the path is not
 substitutable, so it builds the path, and it remembers the miss for
