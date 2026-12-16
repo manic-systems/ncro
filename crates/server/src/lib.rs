@@ -387,7 +387,7 @@ async fn narinfo(
     return StatusCode::NOT_FOUND.into_response();
   };
   let hop = Hop::from_headers(req.headers());
-  let candidates = upstream_urls(&state, true).await;
+  let candidates = upstream_urls(&state).await;
   match state.router.resolve(hash, &candidates, hop).await {
     Ok(result) => {
       tracing::info!(
@@ -526,8 +526,19 @@ async fn realisation(
   }
 
   let mut attempts = JoinSet::new();
-  for upstream in upstream_urls(state, false).await {
+  let mut unanswered = Vec::new();
+  let mut failed_elsewhere = false;
+  for upstream in upstream_urls(state).await {
     if !serves_realisations(state, &upstream) {
+      continue;
+    }
+    let down = state
+      .prober
+      .get_health(&upstream)
+      .await
+      .is_some_and(|health| health.status == Status::Down);
+    if down {
+      unanswered.push(upstream);
       continue;
     }
 
@@ -560,12 +571,14 @@ async fn realisation(
       },
       Ok((upstream, Ok(Err(err)))) => {
         tracing::debug!(upstream, path, error = %Report::new(err), "realisation fetch failed");
+        unanswered.push(upstream);
       },
       Ok((upstream, Err(_))) => {
         tracing::debug!(upstream, path, "realisation fetch timed out");
+        unanswered.push(upstream);
       },
       Ok((_, Ok(Ok(None)))) => misses += 1,
-      Err(_) => {},
+      Err(_) => failed_elsewhere = true,
     }
   }
 
@@ -598,11 +611,17 @@ async fn realisation(
         }
       },
       Ok(Ok(None)) => misses += 1,
-      Ok(Err(_)) | Err(_) => {},
+      Ok(Err(_)) | Err(_) => failed_elsewhere = true,
     }
   }
 
-  if hop == Hop::Client && misses == asked {
+  if failed_elsewhere
+    || !state.router.all_skip_when_unavailable(&unanswered).await
+  {
+    return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
+  }
+
+  if hop == Hop::Client && misses == asked && unanswered.is_empty() {
     let _ = state
       .db
       .set_negative(path, state.router.negative_ttl())
@@ -1035,16 +1054,14 @@ async fn try_fallback_narinfo(
   }
 }
 
-/// Upstreams fastest first. Narinfo lookups pass `include_down`: the router
-/// counts a down upstream as unanswered, so a miss elsewhere does not become a
-/// 404 while it might have the path.
-async fn upstream_urls(state: &AppState, include_down: bool) -> Vec<String> {
+/// All known upstreams ordered fastest first, including down ones so callers
+/// can distinguish a confirmed miss from an unreachable upstream.
+async fn upstream_urls(state: &AppState) -> Vec<String> {
   let urls = state
     .prober
     .sorted_by_latency()
     .await
     .into_iter()
-    .filter(|h| include_down || h.status != Status::Down)
     .map(|h| h.url)
     .collect::<Vec<_>>();
   if urls.is_empty() {
@@ -1310,5 +1327,275 @@ mod tests {
     h.last_probe = now.checked_sub(Duration::from_secs(5));
     let full = upstream_status_full(h, now, "http", false);
     assert_eq!(full.last_probe_secs_ago, Some(5));
+  }
+}
+
+#[cfg(test)]
+mod status_tests {
+  #![expect(clippy::unwrap_used, reason = "Fine in tests")]
+  use std::{future::pending, net::SocketAddr, time::Duration};
+
+  use ncro_config::{
+    HumanDuration,
+    NarHedgingConfig,
+    OnUnavailable,
+    UpstreamConfig,
+  };
+  use ncro_db::Db;
+  use ncro_health::Prober;
+  use ncro_router::{Router, RouterTuning};
+  use ncro_upstream::Upstreams;
+  use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+  };
+
+  use super::{AppConfig, app};
+
+  const HASH: &str = "59nl38lak0j0psf74xkvhqak61lisj0m";
+  const REALISATION: &str = "/realisations/sha256:abc!out.doi";
+
+  enum Reply {
+    Answer(u16, String),
+    /// Accepts the request and never answers, like an unroutable host.
+    Hang,
+  }
+
+  fn narinfo() -> String {
+    format!(
+      "StorePath: /nix/store/{HASH}-hello\nURL: nar/{HASH}.nar\nCompression: \
+       none\nNarHash: sha256:abc\nNarSize: 1\nReferences: \n"
+    )
+  }
+
+  fn missing(_: &str) -> Reply {
+    Reply::Answer(404, String::new())
+  }
+
+  fn hang(_: &str) -> Reply {
+    Reply::Hang
+  }
+
+  fn failing(_: &str) -> Reply {
+    Reply::Answer(500, String::new())
+  }
+
+  fn has_narinfo(line: &str) -> Reply {
+    if line.contains(".narinfo ") {
+      Reply::Answer(200, narinfo())
+    } else {
+      Reply::Answer(404, String::new())
+    }
+  }
+
+  fn nar_fails(line: &str) -> Reply {
+    if line.contains(".nar ") {
+      Reply::Answer(500, String::new())
+    } else {
+      has_narinfo(line)
+    }
+  }
+
+  /// Serves each request line with `reply`.
+  async fn spawn_upstream(reply: fn(&str) -> Reply) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+      loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+          return;
+        };
+        tokio::spawn(async move {
+          let mut buf = [0_u8; 2048];
+          let Ok(n @ 1..) = stream.read(&mut buf).await else {
+            return;
+          };
+          let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+          let line = request.lines().next().unwrap_or_default().to_string();
+          let Reply::Answer(status, body) = reply(&line) else {
+            pending::<()>().await;
+            return;
+          };
+          let body = if line.starts_with("HEAD ") { "" } else { &body };
+          let response = format!(
+            "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: \
+             {}\r\n\r\n{body}",
+            body.len()
+          );
+          let _ = stream.write_all(response.as_bytes()).await;
+        });
+      }
+    });
+    url
+  }
+
+  fn upstream(url: &str) -> UpstreamConfig {
+    UpstreamConfig {
+      url: url.to_string(),
+      narinfo_timeout: Some(HumanDuration(Duration::from_millis(300))),
+      ..Default::default()
+    }
+  }
+
+  struct Ncro {
+    addr:   SocketAddr,
+    prober: Prober,
+  }
+
+  impl Ncro {
+    async fn start(
+      upstreams: Vec<UpstreamConfig>,
+      fallback: Option<UpstreamConfig>,
+    ) -> Self {
+      let db = Db::open(":memory:", 100, Duration::from_secs(1))
+        .await
+        .unwrap();
+      let backends = Upstreams::new().unwrap();
+      for upstream in upstreams.iter().chain(&fallback) {
+        backends.register(upstream);
+      }
+      let prober = Prober::new(0.3, backends.clone());
+      prober.init_upstreams(&upstreams).await;
+      let router = Router::new(
+        db.clone(),
+        prober.clone(),
+        backends.clone(),
+        Duration::from_hours(1),
+        Duration::from_millis(500),
+        Duration::from_mins(10),
+        RouterTuning {
+          max_concurrent_races:      4,
+          per_upstream_max_inflight: 2,
+          in_memory_negative_ttl:    Duration::from_secs(5),
+          upstream_cooldown:         Duration::from_mins(1),
+        },
+      );
+      for upstream in fallback.iter().chain(&upstreams) {
+        router.register_upstream(upstream).await.unwrap();
+      }
+      let app = app(router, prober.clone(), db, backends, AppConfig {
+        upstreams,
+        fallback_cache: fallback,
+        nar_hedging: NarHedgingConfig::default(),
+        cache_priority: 30,
+        want_mass_query: false,
+        read_timeout: Duration::from_millis(500),
+        write_timeout: Duration::from_secs(5),
+      });
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+      Self { addr, prober }
+    }
+
+    async fn get(&self, path: &str) -> (u16, String) {
+      let mut stream = TcpStream::connect(self.addr).await.unwrap();
+      let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: ncro\r\nConnection: close\r\n\r\n"
+      );
+      stream.write_all(request.as_bytes()).await.unwrap();
+      let mut response = String::new();
+      stream.read_to_string(&mut response).await.unwrap();
+      let status = response[9..12].parse().unwrap();
+      let body = response
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, body)| body)
+        .to_string();
+      (status, body)
+    }
+
+    /// The NAR status for `HASH`, fetched through the URL ncro's narinfo gives.
+    async fn nar_status(&self) -> u16 {
+      let (status, narinfo) = self.get(&format!("/{HASH}.narinfo")).await;
+      assert_eq!(status, 200);
+      let url = narinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("URL: "))
+        .unwrap();
+      self.get(&format!("/{url}")).await.0
+    }
+  }
+
+  #[tokio::test]
+  async fn narinfo_miss_is_unavailable_while_a_down_upstream_might_have_it() {
+    let missing = spawn_upstream(missing).await;
+    let down = spawn_upstream(has_narinfo).await;
+    let ncro =
+      Ncro::start(vec![upstream(&missing), upstream(&down)], None).await;
+    for _ in 0..10 {
+      ncro.prober.record_failure(&down).await;
+    }
+
+    assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 502);
+  }
+
+  #[tokio::test]
+  async fn fallback_miss_is_not_final_while_an_upstream_is_unanswered() {
+    let dead = spawn_upstream(hang).await;
+    let fallback = spawn_upstream(missing).await;
+    let ncro =
+      Ncro::start(vec![upstream(&dead)], Some(upstream(&fallback))).await;
+
+    assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 502);
+  }
+
+  #[tokio::test]
+  async fn fallback_serves_narinfo_while_upstreams_are_unanswered() {
+    let dead = spawn_upstream(hang).await;
+    let fallback = spawn_upstream(has_narinfo).await;
+    let ncro =
+      Ncro::start(vec![upstream(&dead)], Some(upstream(&fallback))).await;
+
+    assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 200);
+  }
+
+  #[tokio::test]
+  async fn nar_that_failed_to_download_is_unavailable() {
+    let source = spawn_upstream(nar_fails).await;
+    let ncro = Ncro::start(vec![upstream(&source)], None).await;
+
+    assert_eq!(ncro.nar_status().await, 502);
+  }
+
+  #[tokio::test]
+  async fn nar_missing_everywhere_is_not_found() {
+    let source = spawn_upstream(has_narinfo).await;
+    let ncro = Ncro::start(vec![upstream(&source)], None).await;
+
+    assert_eq!(ncro.nar_status().await, 404);
+  }
+
+  #[tokio::test]
+  async fn realisation_an_upstream_failed_to_answer_is_unavailable() {
+    let missing = spawn_upstream(missing).await;
+    let failing = spawn_upstream(failing).await;
+    let ncro =
+      Ncro::start(vec![upstream(&missing), upstream(&failing)], None).await;
+
+    assert_eq!(ncro.get(REALISATION).await.0, 502);
+  }
+
+  #[tokio::test]
+  async fn realisation_missing_everywhere_is_not_found() {
+    let missing = spawn_upstream(missing).await;
+    let ncro = Ncro::start(vec![upstream(&missing)], None).await;
+
+    assert_eq!(ncro.get(REALISATION).await.0, 404);
+  }
+
+  #[tokio::test]
+  async fn realisation_ignores_a_failing_skip_upstream() {
+    let missing = spawn_upstream(missing).await;
+    let optional = spawn_upstream(failing).await;
+    let ncro = Ncro::start(
+      vec![upstream(&missing), UpstreamConfig {
+        on_unavailable: OnUnavailable::Skip,
+        ..upstream(&optional)
+      }],
+      None,
+    )
+    .await;
+
+    assert_eq!(ncro.get(REALISATION).await.0, 404);
   }
 }

@@ -502,6 +502,18 @@ impl Router {
     }
   }
 
+  /// Whether a miss may be answered although none of `unanswered` could be
+  /// asked: true when they all use `on_unavailable = "skip"`. Upstreams that
+  /// were never registered, such as discovered peers, count as `skip`.
+  pub async fn all_skip_when_unavailable(&self, unanswered: &[String]) -> bool {
+    let modes = self.inner.upstream_on_unavailable.read().await;
+    unanswered.iter().all(|url| {
+      modes
+        .get(url)
+        .is_none_or(|mode| *mode == OnUnavailable::Skip)
+    })
+  }
+
   /// How long a confirmed miss is remembered.
   #[must_use]
   pub fn negative_ttl(&self) -> Duration {
@@ -861,14 +873,9 @@ impl Router {
     unanswered: &[String],
     attempts: u32,
   ) -> Result<RaceOutcome, RouterError> {
-    let modes = self.inner.upstream_on_unavailable.read().await;
-    let skipped = |url: &String| {
-      modes.get(url).copied().unwrap_or(OnUnavailable::Skip)
-        == OnUnavailable::Skip
-    };
     let (outcome, label) = if unanswered.is_empty() {
       (Ok(RaceOutcome::NotFound { confirmed: true }), "not_found")
-    } else if unanswered.iter().all(skipped) {
+    } else if self.all_skip_when_unavailable(unanswered).await {
       (
         Ok(RaceOutcome::NotFound { confirmed: false }),
         "not_found_unconfirmed",
@@ -876,7 +883,6 @@ impl Router {
     } else {
       (Err(RouterError::UpstreamUnavailable), "unavailable")
     };
-    drop(modes);
     ncro_metrics::get()
       .narinfo_upstream_attempts_per_resolve
       .with_label_values(&[label])
