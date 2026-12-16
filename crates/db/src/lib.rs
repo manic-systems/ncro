@@ -136,6 +136,11 @@ impl Db {
     })
   }
 
+  /// Closes every connection. Queries made afterwards fail.
+  pub async fn close(&self) {
+    self.pool.close().await;
+  }
+
   /// # Errors
   ///
   /// Returns [`DbError`] on `SQLite` query failure or invalid stored data.
