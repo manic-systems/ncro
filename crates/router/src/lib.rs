@@ -46,8 +46,6 @@ pub enum RouterError {
   Backend(#[from] BackendError),
   #[error("parse narinfo")]
   ParseNarinfo(#[from] NarInfoError),
-  #[error(transparent)]
-  Db(#[from] DbError),
 }
 
 #[derive(Debug, Error)]
@@ -511,9 +509,9 @@ impl Router {
   ///
   /// # Errors
   ///
-  /// Returns [`RouterError::NotFound`] if no upstream has the path,
-  /// [`RouterError::UpstreamUnavailable`] if all upstreams failed, or a
-  /// database/network error propagated from a dependency.
+  /// Returns [`RouterError::NotFound`] if no upstream has the path, and
+  /// [`RouterError::UpstreamUnavailable`] if an upstream that might have it
+  /// did not answer.
   pub async fn resolve(
     &self,
     store_hash: &str,
@@ -604,10 +602,11 @@ impl Router {
       ncro_metrics::get().narinfo_memory_negative_hits.inc();
       return Err(RouterError::NotFound);
     }
-    if let Some(result) = self.valid_cached_route(store_hash, hop).await? {
+    if let Some(result) = self.valid_cached_route(store_hash, hop).await {
       return Ok(Some(result));
     }
-    if self.inner.db.is_negative(store_hash).await? {
+    let negative = self.inner.db.is_negative(store_hash).await;
+    if route_cache_ok(negative, "read negative cache") == Some(true) {
       return Err(RouterError::NotFound);
     }
     Ok(None)
@@ -617,7 +616,7 @@ impl Router {
     &self,
     store_hash: &str,
     hop: Hop,
-  ) -> Result<Option<ResolveResult>, RouterError> {
+  ) -> Option<ResolveResult> {
     if let Some(cached) = self.inner.lru.get(store_hash) {
       let fetched = match self
         .cached_route_filter_check(
@@ -632,7 +631,7 @@ impl Router {
         CachedFilterCheck::Fetched(bytes) => Some(bytes),
         CachedFilterCheck::Rejected => {
           self.inner.lru.invalidate(store_hash);
-          return Ok(None);
+          return None;
         },
       };
       ncro_metrics::get().narinfo_cache_hits.inc();
@@ -647,17 +646,16 @@ impl Router {
           .lru
           .insert(store_hash.to_string(), Arc::new(result.clone()));
       }
-      return Ok(Some(result));
+      return Some(result);
     }
-    let Some(mut entry) = self.inner.db.get_route(store_hash).await? else {
-      return Ok(None);
-    };
+    let route = self.inner.db.get_route(store_hash).await;
+    let mut entry = route_cache_ok(route, "read route")??;
     if !entry.is_valid() {
-      return Ok(None);
+      return None;
     }
     let health = self.inner.prober.get_health(&entry.upstream_url).await;
     if health.as_ref().is_some_and(|h| h.status == Status::Down) {
-      return Ok(None);
+      return None;
     }
     match self
       .cached_route_filter_check(
@@ -674,16 +672,16 @@ impl Router {
           .fetch_narinfo(&entry.upstream_url, store_hash, hop)
           .await
         else {
-          return Ok(None);
+          return None;
         };
         entry.narinfo_bytes = Some(bytes);
-        self.inner.db.set_route(&entry).await?;
+        route_cache_ok(self.inner.db.set_route(&entry).await, "store route");
       },
       CachedFilterCheck::Fetched(bytes) => {
         entry.narinfo_bytes = Some(bytes);
-        self.inner.db.set_route(&entry).await?;
+        route_cache_ok(self.inner.db.set_route(&entry).await, "store route");
       },
-      CachedFilterCheck::Rejected => return Ok(None),
+      CachedFilterCheck::Rejected => return None,
     }
     ncro_metrics::get().narinfo_cache_hits.inc();
     let narinfo_bytes = self
@@ -701,7 +699,7 @@ impl Router {
     };
     let arc = Arc::new(result.clone());
     self.inner.lru.insert(store_hash.to_string(), arc);
-    Ok(Some(result))
+    Some(result)
   }
 
   async fn race(
@@ -1090,7 +1088,7 @@ impl Router {
       .record_latency(&winner.url, winner.latency_ms)
       .await;
     let now = Timestamp::now();
-    self
+    let stored = self
       .inner
       .db
       .set_route(&RouteEntry {
@@ -1110,7 +1108,8 @@ impl Router {
         upstream_nar_url,
         narinfo_bytes: body.clone(),
       })
-      .await?;
+      .await;
+    route_cache_ok(stored, "store route");
     let result = ResolveResult {
       url:           winner.url.clone(),
       latency_ms:    winner.latency_ms,
@@ -1445,6 +1444,15 @@ fn filter_rule_matches(rule: &FilterRule, narinfo: &NarInfo) -> bool {
 
 fn hop_headers(hop: Hop) -> HeaderMap {
   HeaderMap::from_iter([(HOP_HEADER, hop.outgoing())])
+}
+
+/// Logs route-DB failures and degrades to an uncached lookup.
+fn route_cache_ok<T>(result: Result<T, DbError>, operation: &str) -> Option<T> {
+  result
+    .map_err(|err| {
+      tracing::warn!(operation, error = %Report::new(err), "route database query failed");
+    })
+    .ok()
 }
 
 const fn commit_error_is_retryable(err: &RouterError) -> bool {
@@ -2652,6 +2660,25 @@ mod tests {
     let _ = timed_resolve(&router, "hash0", slice::from_ref(&busy.url)).await;
     eventually(|| busy.requests() == 1).await;
     assert!(router.in_cooldown(&busy.url));
+  }
+
+  #[tokio::test]
+  async fn database_failure_does_not_fail_a_lookup() {
+    let present = spawn_mock(MockMode::Present).await;
+    let missing = spawn_mock(MockMode::Missing).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      present.config(TIMEOUT)
+    ])
+    .await;
+    router.inner.db.close().await;
+
+    let (found, _) =
+      timed_resolve(&router, "hash0", slice::from_ref(&present.url)).await;
+    assert_eq!(found.unwrap().url, present.url);
+
+    let (missed, _) =
+      timed_resolve(&router, "hash1", slice::from_ref(&missing.url)).await;
+    assert!(matches!(missed, Err(RouterError::NotFound)));
   }
 
   #[tokio::test]
