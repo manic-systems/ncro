@@ -1,5 +1,5 @@
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, HashMap, HashSet},
   str,
   sync::{Arc, Mutex as StdMutex, PoisonError},
   time::{Duration, Instant},
@@ -203,8 +203,18 @@ struct RouterInner {
   race_semaphore:           Arc<Semaphore>,
   per_upstream_limit:       u32,
   upstream_semaphores:      DashMap<(String, Hop), Arc<Semaphore>>,
-  upstream_cooldown:        DashMap<String, Instant>,
+  upstream_cooldown:        DashMap<String, Cooldown>,
   upstream_cooldown_window: Duration,
+}
+
+/// Races skip an upstream while it has a cooldown entry. Only a successful
+/// background probe removes the entry, so no client request waits on a host
+/// that may still be down.
+#[derive(Debug, Clone, Copy)]
+enum Cooldown {
+  Until(Instant),
+  /// The cooldown expired and a single probe is testing the upstream.
+  Probing,
 }
 
 #[derive(Debug)]
@@ -241,8 +251,17 @@ enum RaceGroupError {
 
 enum RaceAttempt {
   Winner(RaceResult),
-  NotFound,
+  NotFound { upstream: String },
   NetworkError { upstream: String },
+}
+
+impl RaceAttempt {
+  fn upstream(&self) -> &str {
+    match self {
+      Self::Winner(result) => &result.url,
+      Self::NotFound { upstream } | Self::NetworkError { upstream } => upstream,
+    }
+  }
 }
 
 struct InflightGuard<'a> {
@@ -662,6 +681,14 @@ impl Router {
     if candidates.is_empty() {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
+    let effective_candidates = self.cooldown_filtered_candidates(candidates);
+    if effective_candidates.is_empty() {
+      ncro_metrics::get()
+        .narinfo_upstream_attempts_per_resolve
+        .with_label_values(&["unavailable"])
+        .observe(0.0);
+      return Err(RouterError::UpstreamUnavailable);
+    }
     let _race_permit = if hop == Hop::Client {
       let wait_start = Instant::now();
       let permit = Arc::clone(&self.inner.race_semaphore)
@@ -675,13 +702,6 @@ impl Router {
       Some(permit)
     } else {
       None
-    };
-
-    let filtered = self.cooldown_filtered_candidates(candidates);
-    let effective_candidates = if filtered.is_empty() {
-      candidates.to_vec()
-    } else {
-      filtered
     };
 
     // Group candidates by priority. Lower number means higher priority, tried
@@ -798,12 +818,13 @@ impl Router {
               latency_ms: start.elapsed().as_secs_f64() * 1000.0,
             })
           },
-          Ok(None) => RaceAttempt::NotFound,
+          Ok(None) => RaceAttempt::NotFound { upstream },
           Err(_) => RaceAttempt::NetworkError { upstream },
         }
       });
     }
 
+    let mut pending: HashSet<&str> = group.iter().map(String::as_str).collect();
     let mut net_errs = 0usize;
     let mut not_founds = 0usize;
     let mut attempts = 0_u32;
@@ -815,8 +836,18 @@ impl Router {
         break None;
       }
       tokio::select! {
-          () = &mut deadline => break None,
+          () = &mut deadline => {
+              // Dropping these requests would otherwise forget that the
+              // upstream never answered, and the next race would wait again.
+              for upstream in &pending {
+                  self.mark_cooldown(upstream);
+              }
+              break None
+          },
           joined = handles.join_next() => {
+              if let Some(Ok(attempt)) = &joined {
+                  pending.remove(attempt.upstream());
+              }
               match joined {
                   Some(Ok(RaceAttempt::Winner(res))) => {
                       attempts += 1;
@@ -829,7 +860,7 @@ impl Router {
                       net_errs += 1;
                       self.mark_cooldown(&upstream);
                   },
-                  Some(Ok(RaceAttempt::NotFound)) => {
+                  Some(Ok(RaceAttempt::NotFound { .. })) => {
                       attempts += 1;
                       ncro_metrics::get().narinfo_upstream_attempts.inc();
                       not_founds += 1;
@@ -863,25 +894,81 @@ impl Router {
   fn cooldown_filtered_candidates(&self, candidates: &[String]) -> Vec<String> {
     candidates
       .iter()
-      .filter(|url| !self.in_cooldown(url))
+      .filter(|url| self.admits(url))
       .cloned()
       .collect()
   }
 
+  /// Whether a race may use `url`. The first caller to see an expired
+  /// cooldown starts the probe.
+  fn admits(&self, url: &str) -> bool {
+    let Entry::Occupied(mut entry) =
+      self.inner.upstream_cooldown.entry(url.to_string())
+    else {
+      return true;
+    };
+    if let Cooldown::Until(until) = *entry.get()
+      && until <= Instant::now()
+    {
+      entry.insert(Cooldown::Probing);
+      drop(entry);
+      self.spawn_probe(url.to_string());
+    }
+    false
+  }
+
+  #[cfg(test)]
   fn in_cooldown(&self, url: &str) -> bool {
-    let now = Instant::now();
-    self
-      .inner
-      .upstream_cooldown
-      .remove_if(url, |_, until| *until <= now);
-    self.inner.upstream_cooldown.contains_key(url)
+    self.inner.upstream_cooldown.get(url).is_some_and(|state| {
+      match *state {
+        Cooldown::Until(until) => until > Instant::now(),
+        Cooldown::Probing => true,
+      }
+    })
   }
 
   fn mark_cooldown(&self, url: &str) {
-    self.inner.upstream_cooldown.insert(
-      url.to_string(),
-      Instant::now() + self.inner.upstream_cooldown_window,
-    );
+    let window = self.inner.upstream_cooldown_window;
+    let previous = self
+      .inner
+      .upstream_cooldown
+      .insert(url.to_string(), Cooldown::Until(Instant::now() + window));
+    if previous.is_none() {
+      tracing::warn!(
+        upstream = url,
+        cooldown = ?window,
+        "upstream unreachable; skipping it until a probe succeeds"
+      );
+    }
+  }
+
+  fn spawn_probe(&self, url: String) {
+    let router = self.clone();
+    tokio::spawn(async move {
+      let timeout = router.narinfo_timeout(&url).await;
+      // Any HTTP answer, including 404, shows the upstream is serving again.
+      let reachable = router
+        .inner
+        .upstreams
+        .get(&url)
+        .send(
+          Method::HEAD,
+          "/nix-cache-info",
+          HeaderMap::new(),
+          Some(timeout),
+        )
+        .await
+        .is_ok();
+      if reachable {
+        router
+          .inner
+          .upstream_cooldown
+          .remove_if(&url, |_, state| matches!(state, Cooldown::Probing));
+        tracing::info!(upstream = url, "upstream reachable again");
+      } else {
+        router.mark_cooldown(&url);
+      }
+    });
   }
 
   /// Peer races get their own gates, since a client race holds its gate
@@ -1371,18 +1458,29 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
   #![expect(clippy::unwrap_used, reason = "Fine in tests")]
-  use std::{slice, sync::Arc, time::Duration};
+  use std::{
+    future::pending,
+    slice,
+    sync::{
+      Arc,
+      Mutex as StdMutex,
+      atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+  };
 
   use data_encoding::BASE64;
   use ed25519_compact::{KeyPair, Seed};
   use jiff::{SignedDuration, Timestamp};
-  use ncro_config::{NarUrlMode, UpstreamConfig};
+  use ncro_config::{HumanDuration, NarUrlMode, UpstreamConfig};
   use ncro_db::{Db, RouteEntry};
   use ncro_health::Prober;
   use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::Mutex,
+    task::JoinSet,
+    time::sleep,
   };
 
   use super::{
@@ -1413,6 +1511,15 @@ mod tests {
     cooldown: Duration,
     upstreams: &[UpstreamConfig],
   ) -> Router {
+    make_router_with_race_timeout(cooldown, Duration::from_secs(5), upstreams)
+      .await
+  }
+
+  async fn make_router_with_race_timeout(
+    cooldown: Duration,
+    race_timeout: Duration,
+    upstreams: &[UpstreamConfig],
+  ) -> Router {
     let db = Db::open(":memory:", 100, Duration::from_secs(1))
       .await
       .unwrap();
@@ -1422,12 +1529,12 @@ mod tests {
     }
     let prober = Prober::new(0.3, registry.clone());
     prober.init_upstreams(upstreams).await;
-    Router::new(
+    let router = Router::new(
       db,
       prober,
       registry,
       Duration::from_hours(1),
-      Duration::from_secs(5),
+      race_timeout,
       Duration::from_mins(10),
       RouterTuning {
         max_concurrent_races:      4,
@@ -1435,7 +1542,11 @@ mod tests {
         in_memory_negative_ttl:    Duration::from_mins(5),
         upstream_cooldown:         cooldown,
       },
-    )
+    );
+    for upstream in upstreams {
+      router.register_upstream(upstream).await.unwrap();
+    }
+    router
   }
 
   async fn spawn_narinfo_server(get_status: u16, store_name: &str) -> String {
@@ -1506,6 +1617,93 @@ mod tests {
       }
     });
     format!("http://{addr}")
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum MockMode {
+    /// Accepts connections and never answers, like an unroutable host.
+    Hang,
+    Present,
+  }
+
+  struct MockUpstream {
+    url:      String,
+    mode:     Arc<StdMutex<MockMode>>,
+    requests: Arc<AtomicUsize>,
+  }
+
+  impl MockUpstream {
+    fn set_mode(&self, mode: MockMode) {
+      *self.mode.lock().unwrap() = mode;
+    }
+
+    fn requests(&self) -> usize {
+      self.requests.load(Ordering::SeqCst)
+    }
+
+    fn config(&self, narinfo_timeout: Duration) -> UpstreamConfig {
+      UpstreamConfig {
+        url: self.url.clone(),
+        narinfo_timeout: Some(HumanDuration(narinfo_timeout)),
+        ..Default::default()
+      }
+    }
+  }
+
+  async fn spawn_mock(mode: MockMode) -> MockUpstream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mode = Arc::new(StdMutex::new(mode));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (shared_mode, counter) = (Arc::clone(&mode), Arc::clone(&requests));
+    tokio::spawn(async move {
+      loop {
+        let Ok((mut stream, _)) = listener.accept().await else {
+          return;
+        };
+        let mode = Arc::clone(&shared_mode);
+        let counter = Arc::clone(&counter);
+        tokio::spawn(async move {
+          let mut buf = [0_u8; 1024];
+          let Ok(n @ 1..) = stream.read(&mut buf).await else {
+            return;
+          };
+          counter.fetch_add(1, Ordering::SeqCst);
+          let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+          let mode = *mode.lock().unwrap();
+          let response = match mode {
+            MockMode::Hang => {
+              pending::<()>().await;
+              return;
+            },
+            MockMode::Present
+              if request.starts_with("GET ")
+                && request.contains(".narinfo") =>
+            {
+              let body = "StorePath: /nix/store/abc123-present\nURL: \
+                          nar/test.nar.xz\nCompression: xz\nNarHash: \
+                          sha256:abc\nNarSize: 1\nReferences: \n";
+              format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: \
+                 {}\r\n\r\n{body}",
+                body.len()
+              )
+            },
+            MockMode::Present => {
+              "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: \
+               0\r\n\r\n"
+                .to_string()
+            },
+          };
+          let _ = stream.write_all(response.as_bytes()).await;
+        });
+      }
+    });
+    MockUpstream {
+      url,
+      mode,
+      requests,
+    }
   }
 
   fn signed_narinfo(key_name: &str) -> (NarInfo, String) {
@@ -2020,5 +2218,150 @@ mod tests {
     let router = make_router(Duration::from_mins(1)).await;
     let gate = router.upstream_gate("https://cache.example.com", Hop::Client);
     assert_eq!(gate.available_permits(), 2);
+  }
+
+  const FAST: Duration = Duration::from_millis(150);
+
+  async fn timed_resolve(
+    router: &Router,
+    hash: &str,
+    candidates: &[String],
+  ) -> (Result<super::ResolveResult, RouterError>, Duration) {
+    let start = Instant::now();
+    let result = router.resolve(hash, candidates, Hop::Client).await;
+    (result, start.elapsed())
+  }
+
+  #[tokio::test]
+  async fn all_upstreams_cooled_down_fails_fast_without_contacting_them() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      dead.config(Duration::from_millis(500))
+    ])
+    .await;
+    let candidates = [dead.url.clone()];
+
+    let (first, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+    assert!(router.in_cooldown(&dead.url));
+
+    let (second, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(second, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < FAST, "cooled-down race took {elapsed:?}");
+    assert_eq!(dead.requests(), 1);
+  }
+
+  #[tokio::test]
+  async fn race_deadline_cools_down_upstreams_still_pending() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_race_timeout(
+      Duration::from_mins(1),
+      Duration::from_millis(200),
+      &[dead.config(Duration::from_secs(20))],
+    )
+    .await;
+    let candidates = [dead.url.clone()];
+
+    let (first, elapsed) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < Duration::from_secs(2), "race took {elapsed:?}");
+    assert!(router.in_cooldown(&dead.url));
+
+    let (second, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(second, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < FAST, "cooled-down race took {elapsed:?}");
+  }
+
+  #[tokio::test]
+  async fn cooled_down_upstream_recovers_through_background_probe() {
+    let upstream = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_millis(100), &[
+      upstream.config(Duration::from_millis(300)),
+    ])
+    .await;
+    let candidates = [upstream.url.clone()];
+
+    let (first, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+
+    upstream.set_mode(MockMode::Present);
+    sleep(Duration::from_millis(150)).await;
+
+    let (during_probe, elapsed) =
+      timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(
+      during_probe,
+      Err(RouterError::UpstreamUnavailable)
+    ));
+    assert!(elapsed < FAST, "half-open request took {elapsed:?}");
+
+    sleep(Duration::from_millis(100)).await;
+    let (recovered, _) = timed_resolve(&router, "hash1", &candidates).await;
+    assert_eq!(recovered.unwrap().url, upstream.url);
+  }
+
+  #[tokio::test]
+  async fn failed_probe_restarts_cooldown() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_millis(300), &[
+      dead.config(Duration::from_millis(300)),
+    ])
+    .await;
+    let candidates = [dead.url.clone()];
+
+    let _ = timed_resolve(&router, "hash0", &candidates).await;
+    assert_eq!(dead.requests(), 1);
+
+    sleep(Duration::from_millis(400)).await;
+    let (probing, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < FAST, "half-open request took {elapsed:?}");
+    eventually(|| dead.requests() == 2).await;
+
+    // The probe times out after 300ms and starts a new 300ms cooldown.
+    sleep(Duration::from_millis(350)).await;
+    let (cooling, elapsed) = timed_resolve(&router, "hash2", &candidates).await;
+    assert!(matches!(cooling, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < FAST, "cooled-down request took {elapsed:?}");
+    assert_eq!(dead.requests(), 2);
+
+    sleep(Duration::from_millis(350)).await;
+    let _ = timed_resolve(&router, "hash3", &candidates).await;
+    eventually(|| dead.requests() == 3).await;
+  }
+
+  #[tokio::test]
+  async fn concurrent_requests_during_half_open_share_one_probe() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_millis(100), &[
+      dead.config(Duration::from_millis(300)),
+    ])
+    .await;
+    let candidates = vec![dead.url.clone()];
+
+    let _ = timed_resolve(&router, "hash0", &candidates).await;
+    sleep(Duration::from_millis(150)).await;
+
+    let start = Instant::now();
+    let mut requests = JoinSet::new();
+    for i in 0..16 {
+      let router = router.clone();
+      let candidates = candidates.clone();
+      requests.spawn(async move {
+        router
+          .resolve(&format!("hash{}", i + 1), &candidates, Hop::Client)
+          .await
+      });
+    }
+    while let Some(result) = requests.join_next().await {
+      assert!(matches!(
+        result.unwrap(),
+        Err(RouterError::UpstreamUnavailable)
+      ));
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < FAST, "half-open requests took {elapsed:?}");
+
+    eventually(|| dead.requests() == 2).await;
   }
 }

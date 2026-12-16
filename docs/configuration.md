@@ -225,6 +225,14 @@ disk.
 
 <!--markdownlint-enable MD013-->
 
+An upstream enters cooldown when a narinfo request to it fails at the network
+level, or is still unanswered when the race ends. When the cooldown expires, a
+single background `HEAD /nix-cache-info` tests the upstream; it rejoins races
+only after that request gets any HTTP answer, and a failure starts a new
+cooldown. Requests never wait on an upstream in cooldown: if every upstream is
+cooling down, the lookup goes straight to the fallback cache, or fails with 502
+when none is configured.
+
 ### NAR hedging
 
 `[cache.nar_hedging]` overlaps NAR requests when the initial source has not
