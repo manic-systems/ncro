@@ -112,34 +112,26 @@ key is configured, it must be valid Nix `name:base64` syntax.
 
 ### Unreachable upstreams
 
-ncro answers a narinfo with 404 only when it knows the path is absent. An
-upstream that times out, fails at the network level, answers with an error
-status other than 404, 403 or 410, is in
+ncro answers a narinfo with 404 only when every required upstream confirmed the
+path is absent. An upstream that times out, fails at the network level, returns
+an error status other than 404/403/410, is in
 [cooldown](#route-cache-and-request-concurrency), or is marked down by health
-probes has not said whether it has the path, and `on_unavailable` decides what
-that means for a miss:
+probes has not answered. `on_unavailable` controls how that affects a miss:
 
-- `"fail"` (the default): the lookup is unavailable. ncro asks the fallback
-  cache, or answers 502 when there is none. Use it for caches that must be
-  consulted, such as `cache.nixos.org`.
-- `"skip"`: the miss is decided by the other upstreams. Use it for optional
-  sources such as a laptop that is often offline, and for upstreams that may be
-  gone for good. Upstreams found by [discovery](#discovery) always act as
-  `"skip"`.
+- `"fail"` (default): treat the lookup as unavailable, try `fallback_cache`, or
+  answer 502. Use this for required caches such as `cache.nixos.org`.
+- `"skip"`: decide the miss from the remaining upstreams. Use this for optional
+  or intermittently offline caches. [Discovered](#discovery) upstreams always
+  use `"skip"`.
 
-`on_unavailable` cannot be set on `fallback_cache`, which is only asked after
-the upstreams.
+`on_unavailable` is rejected on `fallback_cache`. CA realisations follow the
+same rules.
 
-The two answers mean different things to Nix. A 404 tells it the path is not
-substitutable, so it builds the path, and it remembers the miss for
-`narinfo-cache-negative-ttl` (one hour by default). A 502 is an error: recent
-Nix retries it a few times, then stops asking ncro for 60 seconds, and the
-build fails unless `fallback = true` is set in `nix.conf`.
-
-ncro remembers a 404 for `cache.negative_ttl` only when every upstream
-answered. If a `"skip"` upstream could not be asked, ncro still answers 404 but
-looks the path up again on the next request. Nix clients that already received
-that 404 keep it until their own negative TTL expires.
+A 404 is only cached for `cache.negative_ttl` when every upstream answered. If a
+`"skip"` upstream was unreachable, ncro still returns 404 to Nix (which caches
+it for its own `narinfo-cache-negative-ttl`) but re-checks on the next request.
+A 502 causes Nix to retry and then back off from ncro, failing the build unless
+`fallback = true` is set in `nix.conf`.
 
 ### Nar URL mode
 

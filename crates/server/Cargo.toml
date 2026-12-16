@@ -25,5 +25,8 @@ tower-http.workspace    = true
 tracing.workspace       = true
 url.workspace           = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = [ "io-util", "macros", "net", "rt" ] }
+
 [lints]
 workspace = true
