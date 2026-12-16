@@ -705,12 +705,21 @@ impl Router {
     if candidates.is_empty() {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
-    let effective_candidates = self.cooldown_filtered_candidates(candidates);
-    let mut unknown: Vec<String> = candidates
-      .iter()
-      .filter(|url| !effective_candidates.contains(url))
-      .cloned()
-      .collect();
+    let mut effective_candidates = Vec::new();
+    let mut unknown = Vec::new();
+    for url in candidates {
+      let down = self
+        .inner
+        .prober
+        .get_health(url)
+        .await
+        .is_some_and(|health| health.status == Status::Down);
+      if !down && self.admits(url) {
+        effective_candidates.push(url.clone());
+      } else {
+        unknown.push(url.clone());
+      }
+    }
     if effective_candidates.is_empty() {
       return self.decide_miss(&unknown, 0).await;
     }
@@ -908,6 +917,7 @@ impl Router {
     }
   }
 
+  #[cfg(test)]
   fn cooldown_filtered_candidates(&self, candidates: &[String]) -> Vec<String> {
     candidates
       .iter()
@@ -2520,6 +2530,27 @@ mod tests {
     assert!(matches!(result, Err(RouterError::NotFound)));
     assert!(elapsed < FAST, "cooled-down skip upstream took {elapsed:?}");
     assert!(!miss_remembered(&router, "hash1").await);
+  }
+
+  #[tokio::test]
+  async fn upstream_marked_down_by_prober_is_not_an_answer() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let down = spawn_mock(MockMode::Present).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      down.config(TIMEOUT),
+    ])
+    .await;
+    for _ in 0..10 {
+      router.inner.prober.record_failure(&down.url).await;
+    }
+
+    let (result, _) =
+      timed_resolve(&router, "hash0", &[missing.url.clone(), down.url.clone()])
+        .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!miss_remembered(&router, "hash0").await);
+    assert_eq!(down.requests(), 0, "a down upstream is not raced");
   }
 
   #[tokio::test]

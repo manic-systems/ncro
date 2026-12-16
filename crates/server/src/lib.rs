@@ -387,7 +387,7 @@ async fn narinfo(
     return StatusCode::NOT_FOUND.into_response();
   };
   let hop = Hop::from_headers(req.headers());
-  let candidates = upstream_urls(&state).await;
+  let candidates = narinfo_candidates(&state).await;
   match state.router.resolve(hash, &candidates, hop).await {
     Ok(result) => {
       tracing::info!(
@@ -1015,6 +1015,23 @@ async fn upstream_urls(state: &AppState) -> Vec<String> {
     .await
     .into_iter()
     .filter(|h| h.status != Status::Down)
+    .map(|h| h.url)
+    .collect::<Vec<_>>();
+  if urls.is_empty() {
+    state.upstreams.iter().map(|u| u.url.clone()).collect()
+  } else {
+    urls
+  }
+}
+
+/// Down upstreams are included: the router counts them as unanswered, so a
+/// miss elsewhere does not become a 404 while they might have the path.
+async fn narinfo_candidates(state: &AppState) -> Vec<String> {
+  let urls = state
+    .prober
+    .sorted_by_latency()
+    .await
+    .into_iter()
     .map(|h| h.url)
     .collect::<Vec<_>>();
   if urls.is_empty() {
