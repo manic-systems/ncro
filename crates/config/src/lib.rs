@@ -387,6 +387,16 @@ mod tests {
   }
 
   #[test]
+  fn rejects_on_unavailable_on_fallback_cache() -> Result<(), TomlError> {
+    let cfg: Config = toml::from_str(
+      "[[upstreams]]\nurl = \"https://cache.example\"\n\n[fallback_cache]\nurl \
+       = \"https://fallback.example\"\non_unavailable = \"skip\"\n",
+    )?;
+    assert!(cfg.validate().is_err());
+    Ok(())
+  }
+
+  #[test]
   fn parses_upstream_filters() -> misstep::Result<()> {
     let cfg: Config = toml::from_str(
       "[[upstreams]]\nurl = \"https://cache.example\"\n\n\
@@ -1453,6 +1463,12 @@ impl Config {
     }
     if self.fallback_cache.enabled {
       validate_upstream(&self.fallback_cache.upstream, "fallback_cache")?;
+    }
+    if self.fallback_cache.upstream.on_unavailable != OnUnavailable::default() {
+      return Err(ConfigError::Validation(
+        "fallback_cache.on_unavailable has no effect; set it on upstreams"
+          .to_string(),
+      ));
     }
     if self.server.cache_priority < 1 {
       return Err(ConfigError::Validation(format!(

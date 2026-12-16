@@ -407,13 +407,15 @@ async fn serve(config: Option<&Path>) -> misstep::Result<()> {
     },
   );
 
-  for upstream in &cfg.upstreams {
-    router.register_upstream(upstream).await?;
-  }
+  // Settings are keyed by URL, so when the fallback is also an upstream its
+  // upstream settings have to be registered last to win.
   if cfg.fallback_cache.enabled {
     router
       .register_upstream(&cfg.fallback_cache.upstream)
       .await?;
+  }
+  for upstream in &cfg.upstreams {
+    router.register_upstream(upstream).await?;
   }
 
   let (stop_tx, stop_rx) = watch::channel(false);
