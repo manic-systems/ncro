@@ -3,9 +3,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use reqwest::{ClientBuilder, Method, StatusCode, header::HeaderMap};
+use reqwest::{ClientBuilder, Method, header::HeaderMap};
 
-use crate::BackendError;
+use crate::{BackendError, object_or_miss};
 
 const MAX_CLIENT_AGE: Duration = Duration::from_mins(1);
 const USER_AGENT: &str = concat!(
@@ -116,18 +116,6 @@ impl HttpBackend {
         source,
       }
     })?;
-    match resp.status() {
-      status if is_miss_status(status) => Ok(None),
-      status if status.is_success() => Ok(Some(resp)),
-      status => Err(BackendError::Status { url, status }),
-    }
+    object_or_miss(resp, url)
   }
-}
-
-/// The statuses Nix's HTTP binary cache store also treats as a missing file.
-const fn is_miss_status(status: StatusCode) -> bool {
-  matches!(
-    status,
-    StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::GONE
-  )
 }
