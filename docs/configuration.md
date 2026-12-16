@@ -113,7 +113,8 @@ key is configured, it must be valid Nix `name:base64` syntax.
 ### Unreachable upstreams
 
 ncro answers a narinfo with 404 only when it knows the path is absent. An
-upstream that times out, fails at the network level, is in
+upstream that times out, fails at the network level, answers with an error
+status other than 404, 403 or 410, is in
 [cooldown](#route-cache-and-request-concurrency), or is marked down by health
 probes has not said whether it has the path, and `on_unavailable` decides what
 that means for a miss:
@@ -253,12 +254,13 @@ disk.
 <!--markdownlint-enable MD013-->
 
 An upstream enters cooldown when a narinfo request to it fails at the network
-level, or is still unanswered when the race ends. When the cooldown expires, a
-single background `HEAD /nix-cache-info` tests the upstream; it rejoins races
-only after that request gets any HTTP answer, and a failure starts a new
-cooldown. Requests never wait on an upstream in cooldown: if every upstream is
-cooling down, the lookup goes straight to the fallback cache, or fails with 502
-when none is configured.
+level, is still unanswered when the race ends, or is answered with 429 or 503.
+Other error statuses fail only that request. When the cooldown expires, a
+single background `HEAD /nix-cache-info` tests the upstream. It rejoins races
+once that request gets any answer other than 429 or 503, and otherwise starts a
+new cooldown. Requests never wait on an upstream in cooldown. If every upstream
+is cooling down, the lookup goes straight to the fallback cache, or fails with
+502 when none is configured.
 
 ### NAR hedging
 
