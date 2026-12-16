@@ -113,20 +113,28 @@ key is configured, it must be valid Nix `name:base64` syntax.
 ### Unreachable upstreams
 
 ncro answers a narinfo with 404 only when it knows the path is absent. An
-upstream that times out, fails at the network level, or is in
-[cooldown](#route-cache-and-request-concurrency) has not said whether it has the path, and
-`on_unavailable` decides what that means for a miss:
+upstream that times out, fails at the network level, is in
+[cooldown](#route-cache-and-request-concurrency), or is marked down by health
+probes has not said whether it has the path, and `on_unavailable` decides what
+that means for a miss:
 
 - `"fail"` (the default): the lookup is unavailable. ncro asks the fallback
-  cache, or answers 502 when there is none, so Nix does not record a miss that
-  may be wrong. Use it for caches that must be consulted, such as
-  `cache.nixos.org`.
+  cache, or answers 502 when there is none. Use it for caches that must be
+  consulted, such as `cache.nixos.org`.
 - `"skip"`: the miss is decided by the other upstreams. Use it for optional
-  sources such as a laptop that is often offline.
+  sources such as a laptop that is often offline, and for upstreams that may be
+  gone for good.
 
-A 404 is remembered for `cache.negative_ttl` only when every upstream answered.
-If a `"skip"` upstream could not be asked, ncro still answers 404 but looks the
-path up again on the next request, so it is found once that upstream is back.
+The two answers mean different things to Nix. A 404 tells it the path is not
+substitutable, so it builds the path, and it remembers the miss for
+`narinfo-cache-negative-ttl` (one hour by default). A 502 is an error: recent
+Nix retries it a few times, then stops asking ncro for 60 seconds, and the
+build fails unless `fallback = true` is set in `nix.conf`.
+
+ncro remembers a 404 for `cache.negative_ttl` only when every upstream
+answered. If a `"skip"` upstream could not be asked, ncro still answers 404 but
+looks the path up again on the next request. Nix clients that already received
+that 404 keep it until their own negative TTL expires.
 
 ### Nar URL mode
 
