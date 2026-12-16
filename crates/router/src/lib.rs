@@ -1,7 +1,12 @@
 use std::{
-  collections::{BTreeMap, HashMap, HashSet},
+  collections::{BTreeMap, HashMap},
   str,
-  sync::{Arc, Mutex as StdMutex, PoisonError},
+  sync::{
+    Arc,
+    Mutex as StdMutex,
+    PoisonError,
+    atomic::{AtomicBool, Ordering as AtomicOrdering},
+  },
   time::{Duration, Instant},
 };
 
@@ -242,13 +247,13 @@ enum CachedFilterCheck {
   Rejected,
 }
 
-/// Outcome of racing a single priority group.
 struct GroupOutcome {
   winner:     Option<RaceResult>,
   attempts:   u32,
-  /// Upstreams that did not say whether they have the path: the request
-  /// failed, or the deadline cut it off.
+  /// Upstreams that failed or hit the deadline without answering.
   unanswered: Vec<String>,
+  /// Upstreams still in flight when `winner` answered.
+  pending:    Vec<String>,
 }
 
 enum RaceOutcome {
@@ -722,22 +727,25 @@ impl Router {
     if candidates.is_empty() {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
-    let mut effective_candidates = Vec::new();
+    // Group candidates by priority. Lower number means higher priority, tried
+    // first. Upstreams whose health entry is missing get i32::MAX so that they
+    // fall into the lowest-priority group rather than being silently dropped.
+    let mut groups: BTreeMap<i32, Vec<String>> = BTreeMap::new();
     let mut unanswered = Vec::new();
     for url in candidates {
-      let down = self
-        .inner
-        .prober
-        .get_health(url)
-        .await
-        .is_some_and(|health| health.status == Status::Down);
-      if !down && self.admits(url) {
-        effective_candidates.push(url.clone());
-      } else {
+      let health = self.inner.prober.get_health(url).await;
+      // Checked even for a down upstream so an expired cooldown still probes
+      // and clears before the prober marks it up again.
+      let admitted = self.admits(url);
+      let down = health.as_ref().is_some_and(|h| h.status == Status::Down);
+      if down || !admitted {
         unanswered.push(url.clone());
+      } else {
+        let priority = health.map_or(i32::MAX, |h| h.priority);
+        groups.entry(priority).or_default().push(url.clone());
       }
     }
-    if effective_candidates.is_empty() {
+    if groups.is_empty() {
       return self.decide_miss(&unanswered, 0).await;
     }
     let _race_permit = if hop == Hop::Client {
@@ -755,30 +763,19 @@ impl Router {
       None
     };
 
-    // Group candidates by priority. Lower number means higher priority, tried
-    // first. Upstreams whose health entry is missing get i32::MAX so that they
-    // fall into the lowest-priority group rather than being silently dropped.
-    let mut groups: BTreeMap<i32, Vec<String>> = BTreeMap::new();
-    for url in &effective_candidates {
-      let priority = self
-        .inner
-        .prober
-        .get_health(url)
-        .await
-        .map_or(i32::MAX, |h| h.priority);
-      groups.entry(priority).or_default().push(url.clone());
-    }
-
     let mut attempts_total = 0_u32;
     for (_priority, group) in groups {
       let mut group_candidates = group;
       while !group_candidates.is_empty() {
         let outcome = self.race_group(store_hash, &group_candidates, hop).await;
         attempts_total += outcome.attempts;
+        unanswered.extend(outcome.unanswered);
         let Some(winner) = outcome.winner else {
-          unanswered.extend(outcome.unanswered);
           break;
         };
+        // If the winner cannot be used, only upstreams that had not answered
+        // yet may still have the path.
+        group_candidates = outcome.pending;
         let winner_url = winner.url.clone();
         match self.commit_winner(winner, store_hash, hop).await {
           Ok(CommitOutcome::Accepted(result)) => {
@@ -788,9 +785,7 @@ impl Router {
               .observe(f64::from(attempts_total));
             return Ok(RaceOutcome::Won(result));
           },
-          Ok(CommitOutcome::Rejected) => {
-            group_candidates.retain(|url| url != &winner_url);
-          },
+          Ok(CommitOutcome::Rejected) => {},
           Err(err) if commit_error_is_retryable(&err) => {
             if let RouterError::Backend(backend) = &err {
               if backend.upstream_unavailable() {
@@ -804,7 +799,6 @@ impl Router {
               error = %Report::new(err),
               "narinfo winner could not be committed; trying next candidate"
             );
-            group_candidates.retain(|url| url != &winner_url);
           },
           Err(err) => return Err(err),
         }
@@ -841,7 +835,6 @@ impl Router {
     outcome
   }
 
-  /// Race all upstreams in `group` in parallel until one has the path.
   async fn race_group(
     &self,
     store_hash: &str,
@@ -850,21 +843,31 @@ impl Router {
   ) -> GroupOutcome {
     let timeouts = self.inner.narinfo_timeouts.read().await.clone();
     let mut handles = JoinSet::new();
+    let mut pending = HashMap::with_capacity(group.len());
     for upstream in group {
-      let upstream = upstream.clone();
       let path = format!("/{store_hash}.narinfo");
-      let backend = self.inner.upstreams.get(&upstream);
+      let backend = self.inner.upstreams.get(upstream);
       let timeout = timeouts
-        .get(&upstream)
+        .get(upstream)
         .copied()
         .unwrap_or(self.inner.race_timeout);
-      let gate = self.upstream_gate(&upstream, hop);
+      let gate = self.upstream_gate(upstream, hop);
+      let waited = Arc::new(AtomicBool::new(false));
+      pending.insert(upstream.as_str(), Arc::clone(&waited));
+      let upstream = upstream.clone();
       handles.spawn(async move {
-        let Ok(_permit) = gate.acquire_owned().await else {
-          return RaceAttempt::Unanswered {
-            upstream,
-            upstream_unavailable: false,
+        let _permit = if let Ok(permit) = Arc::clone(&gate).try_acquire_owned()
+        {
+          permit
+        } else {
+          waited.store(true, AtomicOrdering::Relaxed);
+          let Ok(permit) = gate.acquire_owned().await else {
+            return RaceAttempt::Unanswered {
+              upstream,
+              upstream_unavailable: false,
+            };
           };
+          permit
         };
         let start = Instant::now();
         match backend
@@ -888,7 +891,6 @@ impl Router {
       });
     }
 
-    let mut pending: HashSet<&str> = group.iter().map(String::as_str).collect();
     let mut unanswered = Vec::new();
     let mut attempts = 0_u32;
     let deadline = time::sleep(self.inner.race_timeout);
@@ -900,48 +902,52 @@ impl Router {
       }
       tokio::select! {
           () = &mut deadline => {
-              // Dropping these requests would otherwise forget that the
-              // upstream never answered, and the next race would wait again.
-              for upstream in &pending {
-                  self.mark_cooldown(upstream);
+              // Cool down upstreams still in flight at the deadline, unless
+              // they spent time queued behind our own per-upstream semaphore.
+              for (upstream, waited) in &pending {
+                  if !waited.load(AtomicOrdering::Relaxed) {
+                      self.mark_cooldown(upstream);
+                  }
               }
               break None
           },
           joined = handles.join_next() => {
-              if let Some(Ok(attempt)) = &joined {
+              let Some(joined) = joined else { break None };
+              attempts += 1;
+              ncro_metrics::get().narinfo_upstream_attempts.inc();
+              if let Ok(attempt) = &joined {
                   pending.remove(attempt.upstream());
               }
               match joined {
-                  Some(Ok(RaceAttempt::Winner(res))) => {
-                      attempts += 1;
-                      ncro_metrics::get().narinfo_upstream_attempts.inc();
-                      break Some(res)
-                  },
-                  Some(Ok(RaceAttempt::Unanswered { upstream, upstream_unavailable })) => {
-                      attempts += 1;
-                      ncro_metrics::get().narinfo_upstream_attempts.inc();
+                  Ok(RaceAttempt::Winner(res)) => break Some(res),
+                  Ok(RaceAttempt::Unanswered { upstream, upstream_unavailable }) => {
                       if upstream_unavailable {
                           self.mark_cooldown(&upstream);
                       }
                       unanswered.push(upstream);
                   },
-                  Some(Ok(RaceAttempt::NotFound { .. }) | Err(_)) => {
-                      attempts += 1;
-                      ncro_metrics::get().narinfo_upstream_attempts.inc();
-                  },
-                  None => break None,
+                  Ok(RaceAttempt::NotFound { .. }) | Err(_) => {},
               }
           }
       }
     };
 
-    // Requests cut off by the deadline, or whose task panicked, never
-    // answered.
-    unanswered.extend(pending.into_iter().map(str::to_string));
+    let pending: Vec<String> =
+      pending.into_keys().map(str::to_string).collect();
+    if winner.is_some() {
+      return GroupOutcome {
+        winner,
+        attempts,
+        unanswered,
+        pending,
+      };
+    }
+    unanswered.extend(pending);
     GroupOutcome {
       winner,
       attempts,
       unanswered,
+      pending: Vec::new(),
     }
   }
 
@@ -1692,12 +1698,18 @@ mod tests {
   struct MockUpstream {
     url:      String,
     mode:     Arc<StdMutex<MockMode>>,
+    delay:    Arc<StdMutex<Duration>>,
     requests: Arc<AtomicUsize>,
   }
 
   impl MockUpstream {
     fn set_mode(&self, mode: MockMode) {
       *self.mode.lock().unwrap() = mode;
+    }
+
+    /// Answers every request only after `delay`.
+    fn set_delay(&self, delay: Duration) {
+      *self.delay.lock().unwrap() = delay;
     }
 
     fn requests(&self) -> usize {
@@ -1717,14 +1729,17 @@ mod tests {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let mode = Arc::new(StdMutex::new(mode));
+    let delay = Arc::new(StdMutex::new(Duration::ZERO));
     let requests = Arc::new(AtomicUsize::new(0));
-    let (shared_mode, counter) = (Arc::clone(&mode), Arc::clone(&requests));
+    let (shared_mode, shared_delay, counter) =
+      (Arc::clone(&mode), Arc::clone(&delay), Arc::clone(&requests));
     tokio::spawn(async move {
       loop {
         let Ok((mut stream, _)) = listener.accept().await else {
           return;
         };
         let mode = Arc::clone(&shared_mode);
+        let delay = Arc::clone(&shared_delay);
         let counter = Arc::clone(&counter);
         tokio::spawn(async move {
           let mut buf = [0_u8; 1024];
@@ -1733,6 +1748,8 @@ mod tests {
           };
           counter.fetch_add(1, Ordering::SeqCst);
           let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+          let delay = *delay.lock().unwrap();
+          sleep(delay).await;
           let mode = *mode.lock().unwrap();
           let response = match mode {
             MockMode::Hang => {
@@ -1776,6 +1793,7 @@ mod tests {
     MockUpstream {
       url,
       mode,
+      delay,
       requests,
     }
   }
@@ -2711,6 +2729,98 @@ mod tests {
     .await;
     assert!(matches!(result, Err(RouterError::NotFound)));
     assert!(!miss_remembered(&router, "hash0").await);
+  }
+
+  #[tokio::test]
+  async fn upstream_queued_behind_own_gate_is_not_cooled_down() {
+    // The test router lets 2 requests per upstream through at a time. The
+    // first 2 races answer in 160ms and the other 2 wait for them, so their
+    // requests are still in flight at the 240ms race deadline.
+    let slow = spawn_mock(MockMode::Missing).await;
+    slow.set_delay(Duration::from_millis(160));
+    let router = make_router_with_race_timeout(
+      Duration::from_mins(1),
+      Duration::from_millis(240),
+      &[slow.config(Duration::from_secs(1))],
+    )
+    .await;
+
+    let mut races = JoinSet::new();
+    for i in 0..4 {
+      let router = router.clone();
+      let candidates = vec![slow.url.clone()];
+      races.spawn(async move {
+        router
+          .resolve(&format!("hash{i}"), &candidates, Hop::Client)
+          .await
+      });
+    }
+    while races.join_next().await.is_some() {}
+
+    assert!(!router.in_cooldown(&slow.url));
+  }
+
+  #[tokio::test]
+  async fn retry_after_rejected_winner_asks_only_unanswered_upstreams() {
+    let rejected = spawn_mock(MockMode::Present).await;
+    rejected.set_delay(Duration::from_millis(100));
+    let missing = spawn_mock(MockMode::Missing).await;
+    let erroring = spawn_mock(MockMode::Status(500)).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      UpstreamConfig {
+        filters: vec![FilterRule {
+          action:  FilterAction::Deny,
+          field:   FilterField::Name,
+          pattern: "present".to_string(),
+        }],
+        ..rejected.config(TIMEOUT)
+      },
+      missing.config(TIMEOUT),
+      erroring.config(TIMEOUT),
+    ])
+    .await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &[
+      rejected.url.clone(),
+      missing.url.clone(),
+      erroring.url.clone(),
+    ])
+    .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert_eq!(missing.requests(), 1, "a 404 is final");
+    assert_eq!(erroring.requests(), 1, "a failed upstream is not retried");
+  }
+
+  #[tokio::test]
+  async fn unanswered_higher_priority_upstream_spans_priority_groups() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let missing = spawn_mock(MockMode::Missing).await;
+    let present = spawn_mock(MockMode::Present).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      UpstreamConfig {
+        priority: 1,
+        ..dead.config(TIMEOUT)
+      },
+      UpstreamConfig {
+        priority: 2,
+        ..missing.config(TIMEOUT)
+      },
+      UpstreamConfig {
+        priority: 2,
+        ..present.config(TIMEOUT)
+      },
+    ])
+    .await;
+
+    let (missed, _) =
+      timed_resolve(&router, "hash0", &[dead.url.clone(), missing.url.clone()])
+        .await;
+    assert!(matches!(missed, Err(RouterError::UpstreamUnavailable)));
+
+    let (found, _) =
+      timed_resolve(&router, "hash1", &[dead.url.clone(), present.url.clone()])
+        .await;
+    assert_eq!(found.unwrap().url, present.url);
   }
 
   #[tokio::test]
