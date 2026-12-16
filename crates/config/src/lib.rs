@@ -369,6 +369,24 @@ mod tests {
   }
 
   #[test]
+  fn parses_upstream_on_unavailable() -> Result<(), TomlError> {
+    let cfg: Config = toml::from_str(
+      "[[upstreams]]\nurl = \"https://cache.example\"\n\n[[upstreams]]\nurl \
+       = \"http://laptop:5000\"\non_unavailable = \"skip\"\n",
+    )?;
+    assert_eq!(cfg.upstreams[0].on_unavailable, OnUnavailable::Fail);
+    assert_eq!(cfg.upstreams[1].on_unavailable, OnUnavailable::Skip);
+    assert!(
+      toml::from_str::<Config>(
+        "[[upstreams]]\nurl = \"https://cache.example\"\non_unavailable = \
+         \"wait\"\n",
+      )
+      .is_err()
+    );
+    Ok(())
+  }
+
+  #[test]
   fn parses_upstream_filters() -> misstep::Result<()> {
     let cfg: Config = toml::from_str(
       "[[upstreams]]\nurl = \"https://cache.example\"\n\n\
@@ -859,6 +877,18 @@ pub enum NarUrlMode {
   ToUpstream,
 }
 
+/// How a narinfo miss is handled while an upstream cannot be reached.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnUnavailable {
+  /// Treat the lookup as unavailable, trying the fallback cache and otherwise
+  /// answering 502.
+  #[default]
+  Fail,
+  /// Decide without this upstream, without negative-caching the miss.
+  Skip,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct FilterRule {
@@ -904,6 +934,8 @@ pub struct UpstreamConfig {
   /// Optional per-upstream timeout for narinfo HEAD races and GET fetches.
   /// When unset, the router's global race timeout is used.
   pub narinfo_timeout: Option<HumanDuration>,
+  /// How a narinfo miss is decided while this upstream is unreachable.
+  pub on_unavailable:  OnUnavailable,
   /// Optional per-upstream timeout for NAR response headers and first byte.
   /// When unset, the server's global `read_timeout` is used.
   pub nar_timeout:     Option<HumanDuration>,
@@ -931,6 +963,7 @@ impl Default for UpstreamConfig {
       filters:         Vec::new(),
       nar_url_mode:    NarUrlMode::default(),
       narinfo_timeout: None,
+      on_unavailable:  OnUnavailable::default(),
       nar_timeout:     None,
       allow_hedging:   true,
       realisations:    true,
@@ -952,6 +985,7 @@ impl fmt::Debug for UpstreamConfig {
       .field("filters", &self.filters)
       .field("nar_url_mode", &self.nar_url_mode)
       .field("narinfo_timeout", &self.narinfo_timeout)
+      .field("on_unavailable", &self.on_unavailable)
       .field("nar_timeout", &self.nar_timeout)
       .field("allow_hedging", &self.allow_hedging)
       .field("realisations", &self.realisations)

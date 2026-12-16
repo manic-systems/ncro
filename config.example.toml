@@ -31,6 +31,7 @@ url      = "https://nix-community.cachix.org"
 # nar_timeout     = "60s"  # timeout for NAR response headers and first byte
 # allow_hedging   = false  # do not launch this upstream as an additional NAR hedge
 # realisations    = false  # this cache publishes no CA realisations, skip it for them
+# on_unavailable  = "skip" # "fail" or "skip" (skip answers 404 while this upstream is down)
 # username        = "ncro"
 # password_file   = "/run/secrets/ncro-upstream-password"
 

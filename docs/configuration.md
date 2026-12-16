@@ -98,6 +98,7 @@ nar_timeout = "60s"
 | `password`        | unset                 | HTTP Basic Auth password. Mutually exclusive with `password_file`.                                                                                |
 | `password_file`   | unset                 | File containing the HTTP Basic Auth password. One trailing newline is removed.                                                                    |
 | `narinfo_timeout` | `"5s"`                | Timeout for this upstream's narinfo HEAD race and GET fetches.                                                                                    |
+| `on_unavailable`  | `"fail"`              | What a narinfo miss means while this upstream is unreachable, described below.                                                                    |
 | `nar_timeout`     | `server.read_timeout` | Time allowed to receive successful NAR response headers and the first body chunk. Streaming continues after this deadline.                        |
 | `allow_hedging`   | `true`                | Permit this upstream to be launched as an additional NAR hedge. Set false for metered or residential sources; it may still be the initial source. |
 | `realisations`    | `true`                | Whether this upstream publishes CA realisations. Set false for caches without them, so build trace lookups skip it.                               |
@@ -108,6 +109,24 @@ nar_timeout = "60s"
 
 `url` must be valid. `password` and `password_file` cannot both be set. When a
 key is configured, it must be valid Nix `name:base64` syntax.
+
+### Unreachable upstreams
+
+ncro answers a narinfo with 404 only when it knows the path is absent. An
+upstream that times out, fails at the network level, or is in
+[cooldown](#route-cache-and-request-concurrency) has not said whether it has the path, and
+`on_unavailable` decides what that means for a miss:
+
+- `"fail"` (the default): the lookup is unavailable. ncro asks the fallback
+  cache, or answers 502 when there is none, so Nix does not record a miss that
+  may be wrong. Use it for caches that must be consulted, such as
+  `cache.nixos.org`.
+- `"skip"`: the miss is decided by the other upstreams. Use it for optional
+  sources such as a laptop that is often offline.
+
+A 404 is remembered for `cache.negative_ttl` only when every upstream answered.
+If a `"skip"` upstream could not be asked, ncro still answers 404 but looks the
+path up again on the next request, so it is found once that upstream is back.
 
 ### Nar URL mode
 
