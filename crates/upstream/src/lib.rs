@@ -55,6 +55,51 @@ pub enum BackendError {
   },
 }
 
+impl BackendError {
+  /// Checks whether this error indicates the upstream itself cannot serve
+  /// requests (network or client failures, 429, or 503), rather than a single
+  /// failing request.
+  ///
+  /// # Returns
+  ///
+  /// `true` if the upstream should be treated as unavailable.
+  #[must_use]
+  pub fn upstream_unavailable(&self) -> bool {
+    match self {
+      Self::HttpClient { .. } | Self::Credentials { .. } => true,
+      Self::Request { source, .. } => !source.is_builder(),
+      Self::Body { source, .. } => !source.is_decode(),
+      Self::Status { status, .. } => {
+        matches!(
+          *status,
+          StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+        )
+      },
+      Self::Sign { .. } | Self::DotSegment { .. } => false,
+    }
+  }
+}
+
+/// The statuses Nix's binary cache store treats as a missing file. S3 answers
+/// 403 for a missing key when the bucket cannot be listed.
+const fn is_miss_status(status: StatusCode) -> bool {
+  matches!(
+    status,
+    StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::GONE
+  )
+}
+
+fn object_or_miss(
+  resp: reqwest::Response,
+  url: String,
+) -> Result<Option<reqwest::Response>, BackendError> {
+  match resp.status() {
+    status if is_miss_status(status) => Ok(None),
+    status if status.is_success() => Ok(Some(resp)),
+    status => Err(BackendError::Status { url, status }),
+  }
+}
+
 pub enum Backend {
   Http(HttpBackend),
   S3(Box<S3Backend>),
@@ -179,5 +224,74 @@ impl Upstreams {
       },
       |backend| Arc::clone(&backend),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  #![expect(clippy::unwrap_used, reason = "Fine in tests")]
+  use std::net::TcpListener;
+
+  use reqwest::{Method, StatusCode, header::HeaderMap};
+
+  use super::{BackendError, Upstreams, is_miss_status};
+
+  fn status_error(status: StatusCode) -> BackendError {
+    BackendError::Status {
+      url: String::new(),
+      status,
+    }
+  }
+
+  #[test]
+  fn missing_object_statuses_match_nix() {
+    for status in [
+      StatusCode::NOT_FOUND,
+      StatusCode::FORBIDDEN,
+      StatusCode::GONE,
+    ] {
+      assert!(is_miss_status(status), "{status}");
+    }
+    for status in [
+      StatusCode::OK,
+      StatusCode::UNAUTHORIZED,
+      StatusCode::INTERNAL_SERVER_ERROR,
+      StatusCode::BAD_GATEWAY,
+    ] {
+      assert!(!is_miss_status(status), "{status}");
+    }
+  }
+
+  #[test]
+  fn only_back_off_statuses_make_an_answering_upstream_unavailable() {
+    for status in [
+      StatusCode::TOO_MANY_REQUESTS,
+      StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+      assert!(status_error(status).upstream_unavailable(), "{status}");
+    }
+    for status in [
+      StatusCode::UNAUTHORIZED,
+      StatusCode::INTERNAL_SERVER_ERROR,
+      StatusCode::BAD_GATEWAY,
+      StatusCode::GATEWAY_TIMEOUT,
+    ] {
+      assert!(!status_error(status).upstream_unavailable(), "{status}");
+    }
+  }
+
+  #[tokio::test]
+  async fn refused_connection_makes_upstream_unavailable() {
+    let addr = TcpListener::bind("127.0.0.1:0")
+      .unwrap()
+      .local_addr()
+      .unwrap();
+    let err = Upstreams::new()
+      .unwrap()
+      .get(&format!("http://{addr}"))
+      .send(Method::HEAD, "/nix-cache-info", HeaderMap::new(), None)
+      .await
+      .unwrap_err();
+    assert!(err.upstream_unavailable());
   }
 }

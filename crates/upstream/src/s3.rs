@@ -43,6 +43,7 @@ use tokio::{
 use crate::{
   BackendError,
   http::{self, RotatingClient},
+  object_or_miss,
   s3::aws_http::ReqwestHttpClient,
 };
 
@@ -191,11 +192,7 @@ impl S3Backend {
           source,
         }
       })?;
-      return match resp.status() {
-        StatusCode::NOT_FOUND => Ok(None),
-        status if status.is_success() => Ok(Some(resp)),
-        status => Err(BackendError::Status { url, status }),
-      };
+      return object_or_miss(resp, url);
     }
   }
 
