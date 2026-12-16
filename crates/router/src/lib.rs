@@ -245,10 +245,11 @@ enum CachedFilterCheck {
 
 /// Outcome of racing a single priority group.
 struct GroupOutcome {
-  winner:      Option<RaceResult>,
-  attempts:    u32,
-  /// Upstreams that did not answer: unreachable, or cut off by the deadline.
-  unavailable: Vec<String>,
+  winner:     Option<RaceResult>,
+  attempts:   u32,
+  /// Upstreams that did not say whether they have the path: the request
+  /// failed, or the deadline cut it off.
+  unanswered: Vec<String>,
 }
 
 enum RaceOutcome {
@@ -262,15 +263,22 @@ enum RaceOutcome {
 
 enum RaceAttempt {
   Winner(RaceResult),
-  NotFound { upstream: String },
-  NetworkError { upstream: String },
+  NotFound {
+    upstream: String,
+  },
+  Unanswered {
+    upstream:             String,
+    upstream_unavailable: bool,
+  },
 }
 
 impl RaceAttempt {
   fn upstream(&self) -> &str {
     match self {
       Self::Winner(result) => &result.url,
-      Self::NotFound { upstream } | Self::NetworkError { upstream } => upstream,
+      Self::NotFound { upstream } | Self::Unanswered { upstream, .. } => {
+        upstream
+      },
     }
   }
 }
@@ -706,7 +714,7 @@ impl Router {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
     let mut effective_candidates = Vec::new();
-    let mut unknown = Vec::new();
+    let mut unanswered = Vec::new();
     for url in candidates {
       let down = self
         .inner
@@ -717,11 +725,11 @@ impl Router {
       if !down && self.admits(url) {
         effective_candidates.push(url.clone());
       } else {
-        unknown.push(url.clone());
+        unanswered.push(url.clone());
       }
     }
     if effective_candidates.is_empty() {
-      return self.decide_miss(&unknown, 0).await;
+      return self.decide_miss(&unanswered, 0).await;
     }
     let _race_permit = if hop == Hop::Client {
       let wait_start = Instant::now();
@@ -759,7 +767,7 @@ impl Router {
         let outcome = self.race_group(store_hash, &group_candidates, hop).await;
         attempts_total += outcome.attempts;
         let Some(winner) = outcome.winner else {
-          unknown.extend(outcome.unavailable);
+          unanswered.extend(outcome.unanswered);
           break;
         };
         let winner_url = winner.url.clone();
@@ -775,9 +783,11 @@ impl Router {
             group_candidates.retain(|url| url != &winner_url);
           },
           Err(err) if commit_error_is_retryable(&err) => {
-            if commit_error_is_network_like(&err) {
-              self.mark_cooldown(&winner_url);
-              unknown.push(winner_url.clone());
+            if let RouterError::Backend(backend) = &err {
+              if backend.upstream_unavailable() {
+                self.mark_cooldown(&winner_url);
+              }
+              unanswered.push(winner_url.clone());
             }
             tracing::warn!(
               upstream = &winner_url,
@@ -791,22 +801,19 @@ impl Router {
         }
       }
     }
-    self.decide_miss(&unknown, attempts_total).await
+    self.decide_miss(&unanswered, attempts_total).await
   }
 
-  /// Every candidate outside `unknown` answered that it cannot serve the
-  /// path. Absence is confirmed only if every candidate answered; an
-  /// unreachable `fail` upstream makes the whole lookup unavailable.
   async fn decide_miss(
     &self,
-    unknown: &[String],
+    unanswered: &[String],
     attempts: u32,
   ) -> Result<RaceOutcome, RouterError> {
-    let outcome = if unknown.is_empty() {
+    let outcome = if unanswered.is_empty() {
       Ok(RaceOutcome::NotFound { confirmed: true })
     } else {
       let skipped = self.inner.skip_when_unavailable.read().await;
-      if unknown.iter().all(|url| skipped.contains(url)) {
+      if unanswered.iter().all(|url| skipped.contains(url)) {
         Ok(RaceOutcome::NotFound { confirmed: false })
       } else {
         Err(RouterError::UpstreamUnavailable)
@@ -843,7 +850,10 @@ impl Router {
       let gate = self.upstream_gate(&upstream, hop);
       handles.spawn(async move {
         let Ok(_permit) = gate.acquire_owned().await else {
-          return RaceAttempt::NetworkError { upstream };
+          return RaceAttempt::Unanswered {
+            upstream,
+            upstream_unavailable: false,
+          };
         };
         let start = Instant::now();
         match backend
@@ -857,13 +867,18 @@ impl Router {
             })
           },
           Ok(None) => RaceAttempt::NotFound { upstream },
-          Err(_) => RaceAttempt::NetworkError { upstream },
+          Err(err) => {
+            RaceAttempt::Unanswered {
+              upstream,
+              upstream_unavailable: err.upstream_unavailable(),
+            }
+          },
         }
       });
     }
 
     let mut pending: HashSet<&str> = group.iter().map(String::as_str).collect();
-    let mut unavailable = Vec::new();
+    let mut unanswered = Vec::new();
     let mut attempts = 0_u32;
     let deadline = time::sleep(self.inner.race_timeout);
     tokio::pin!(deadline);
@@ -891,11 +906,13 @@ impl Router {
                       ncro_metrics::get().narinfo_upstream_attempts.inc();
                       break Some(res)
                   },
-                  Some(Ok(RaceAttempt::NetworkError { upstream })) => {
+                  Some(Ok(RaceAttempt::Unanswered { upstream, upstream_unavailable })) => {
                       attempts += 1;
                       ncro_metrics::get().narinfo_upstream_attempts.inc();
-                      self.mark_cooldown(&upstream);
-                      unavailable.push(upstream);
+                      if upstream_unavailable {
+                          self.mark_cooldown(&upstream);
+                      }
+                      unanswered.push(upstream);
                   },
                   Some(Ok(RaceAttempt::NotFound { .. }) | Err(_)) => {
                       attempts += 1;
@@ -909,11 +926,11 @@ impl Router {
 
     // Requests cut off by the deadline, or whose task panicked, never
     // answered.
-    unavailable.extend(pending.into_iter().map(str::to_string));
+    unanswered.extend(pending.into_iter().map(str::to_string));
     GroupOutcome {
       winner,
       attempts,
-      unavailable,
+      unanswered,
     }
   }
 
@@ -964,7 +981,7 @@ impl Router {
       tracing::warn!(
         upstream = url,
         cooldown = ?window,
-        "upstream unreachable; skipping it until a probe succeeds"
+        "upstream unavailable; skipping it until a probe succeeds"
       );
     }
   }
@@ -973,7 +990,6 @@ impl Router {
     let router = self.clone();
     tokio::spawn(async move {
       let timeout = router.narinfo_timeout(&url).await;
-      // Any HTTP answer, including 404, shows the upstream is serving again.
       let reachable = router
         .inner
         .upstreams
@@ -985,7 +1001,7 @@ impl Router {
           Some(timeout),
         )
         .await
-        .is_ok();
+        .map_or_else(|err| !err.upstream_unavailable(), |_| true);
       if reachable {
         router
           .inner
@@ -1441,10 +1457,6 @@ const fn commit_error_is_retryable(err: &RouterError) -> bool {
   )
 }
 
-const fn commit_error_is_network_like(err: &RouterError) -> bool {
-  matches!(err, RouterError::Backend(_))
-}
-
 fn store_path_name(store_path: &str) -> &str {
   let Some(base) = store_path.rsplit('/').next() else {
     return store_path;
@@ -1652,6 +1664,8 @@ mod tests {
     Hang,
     Missing,
     Present,
+    /// Answers every request with this status.
+    Status(u16),
   }
 
   struct MockUpstream {
@@ -1708,6 +1722,12 @@ mod tests {
               "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: \
                0\r\n\r\n"
                 .to_string()
+            },
+            MockMode::Status(status) => {
+              format!(
+                "HTTP/1.1 {status} Error\r\nConnection: \
+                 close\r\nContent-Length: 0\r\n\r\n"
+              )
             },
             MockMode::Present
               if request.starts_with("GET ")
@@ -2551,6 +2571,87 @@ mod tests {
     assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
     assert!(!miss_remembered(&router, "hash0").await);
     assert_eq!(down.requests(), 0, "a down upstream is not raced");
+  }
+
+  #[tokio::test]
+  async fn server_error_is_unanswered_without_cooling_upstream_down() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let erroring = spawn_mock(MockMode::Status(502)).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      erroring.config(TIMEOUT),
+    ])
+    .await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &[
+      missing.url.clone(),
+      erroring.url.clone(),
+    ])
+    .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!router.in_cooldown(&erroring.url));
+  }
+
+  #[tokio::test]
+  async fn back_off_status_cools_upstream_down() {
+    let busy = spawn_mock(MockMode::Status(503)).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      busy.config(TIMEOUT)
+    ])
+    .await;
+
+    let _ = timed_resolve(&router, "hash0", slice::from_ref(&busy.url)).await;
+    assert!(router.in_cooldown(&busy.url));
+  }
+
+  #[tokio::test]
+  async fn winner_get_server_error_is_unanswered_without_cooldown() {
+    let failing = spawn_narinfo_server(500, "broken").await;
+    let missing = spawn_mock(MockMode::Missing).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      UpstreamConfig {
+        url: failing.clone(),
+        ..Default::default()
+      },
+      missing.config(TIMEOUT),
+    ])
+    .await;
+
+    let (result, _) =
+      timed_resolve(&router, "hash0", &[failing.clone(), missing.url.clone()])
+        .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!router.in_cooldown(&failing));
+  }
+
+  #[tokio::test]
+  async fn probe_readmits_upstream_that_answers_with_an_error() {
+    let upstream = spawn_mock(MockMode::Status(500)).await;
+    let router = make_router_with_upstreams(Duration::from_millis(300), &[
+      upstream.config(TIMEOUT),
+    ])
+    .await;
+    router.mark_cooldown(&upstream.url);
+
+    sleep(Duration::from_millis(350)).await;
+    let _ =
+      timed_resolve(&router, "hash0", slice::from_ref(&upstream.url)).await;
+    eventually(|| !router.in_cooldown(&upstream.url)).await;
+  }
+
+  #[tokio::test]
+  async fn probe_keeps_backing_off_upstream_cooled_down() {
+    let busy = spawn_mock(MockMode::Status(503)).await;
+    let router = make_router_with_upstreams(Duration::from_millis(300), &[
+      busy.config(TIMEOUT),
+    ])
+    .await;
+    router.mark_cooldown(&busy.url);
+
+    sleep(Duration::from_millis(350)).await;
+    let _ = timed_resolve(&router, "hash0", slice::from_ref(&busy.url)).await;
+    eventually(|| busy.requests() == 1).await;
+    assert!(router.in_cooldown(&busy.url));
   }
 
   #[tokio::test]
