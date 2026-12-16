@@ -387,7 +387,7 @@ async fn narinfo(
     return StatusCode::NOT_FOUND.into_response();
   };
   let hop = Hop::from_headers(req.headers());
-  let candidates = narinfo_candidates(&state).await;
+  let candidates = upstream_urls(&state, true).await;
   match state.router.resolve(hash, &candidates, hop).await {
     Ok(result) => {
       tracing::info!(
@@ -526,7 +526,7 @@ async fn realisation(
   }
 
   let mut attempts = JoinSet::new();
-  for upstream in upstream_urls(state).await {
+  for upstream in upstream_urls(state, false).await {
     if !serves_realisations(state, &upstream) {
       continue;
     }
@@ -1035,30 +1035,16 @@ async fn try_fallback_narinfo(
   }
 }
 
-async fn upstream_urls(state: &AppState) -> Vec<String> {
+/// Upstreams fastest first. Narinfo lookups pass `include_down`: the router
+/// counts a down upstream as unanswered, so a miss elsewhere does not become a
+/// 404 while it might have the path.
+async fn upstream_urls(state: &AppState, include_down: bool) -> Vec<String> {
   let urls = state
     .prober
     .sorted_by_latency()
     .await
     .into_iter()
-    .filter(|h| h.status != Status::Down)
-    .map(|h| h.url)
-    .collect::<Vec<_>>();
-  if urls.is_empty() {
-    state.upstreams.iter().map(|u| u.url.clone()).collect()
-  } else {
-    urls
-  }
-}
-
-/// Down upstreams are included: the router counts them as unanswered, so a
-/// miss elsewhere does not become a 404 while they might have the path.
-async fn narinfo_candidates(state: &AppState) -> Vec<String> {
-  let urls = state
-    .prober
-    .sorted_by_latency()
-    .await
-    .into_iter()
+    .filter(|h| include_down || h.status != Status::Down)
     .map(|h| h.url)
     .collect::<Vec<_>>();
   if urls.is_empty() {
