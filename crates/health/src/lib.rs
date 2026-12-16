@@ -1,7 +1,7 @@
 use std::{
   cmp::Ordering,
   collections::HashMap,
-  sync::Arc,
+  sync::{Arc, Mutex as StdMutex, PoisonError},
   time::{Duration, Instant},
 };
 
@@ -83,6 +83,7 @@ impl UpstreamHealth {
 }
 
 type PersistHealth = Arc<dyn Fn(String, f64, u32, u64) + Send + Sync>;
+type RemovalHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Prober {
@@ -94,6 +95,7 @@ struct ProberInner {
   table:          RwLock<HashMap<String, UpstreamHealth>>,
   upstreams:      Upstreams,
   persist_health: RwLock<Option<PersistHealth>>,
+  removal_hook:   StdMutex<Option<RemovalHook>>,
 }
 
 impl Prober {
@@ -106,8 +108,22 @@ impl Prober {
         table: RwLock::new(HashMap::new()),
         upstreams,
         persist_health: RwLock::new(None),
+        removal_hook: StdMutex::new(None),
       }),
     }
+  }
+
+  /// Runs `hook` with the URL of each upstream [`Prober::remove_upstream`]
+  /// removes, replacing any earlier hook.
+  pub fn set_removal_hook<F>(&self, hook: F)
+  where
+    F: Fn(&str) + Send + Sync + 'static,
+  {
+    *self
+      .inner
+      .removal_hook
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
   }
 
   #[must_use]
@@ -343,6 +359,15 @@ impl Prober {
 
   pub async fn remove_upstream(&self, url: &str) {
     self.inner.table.write().await.remove(url);
+    let hook = self
+      .inner
+      .removal_hook
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone();
+    if let Some(hook) = hook {
+      hook(url);
+    }
   }
 }
 

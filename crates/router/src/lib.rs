@@ -228,6 +228,46 @@ enum Cooldown {
   Probing,
 }
 
+/// Restarts the cooldown on drop unless settled, so a cancelled or panicking
+/// probe cannot leave an upstream stuck in [`Cooldown::Probing`].
+struct ProbeGuard {
+  router:  Router,
+  url:     String,
+  settled: bool,
+}
+
+impl ProbeGuard {
+  const fn new(router: Router, url: String) -> Self {
+    Self {
+      router,
+      url,
+      settled: false,
+    }
+  }
+
+  fn settle(mut self, reachable: bool) {
+    self.settled = true;
+    if reachable {
+      self
+        .router
+        .inner
+        .upstream_cooldown
+        .remove_if(&self.url, |_, state| matches!(state, Cooldown::Probing));
+      tracing::info!(upstream = self.url, "upstream reachable again");
+    } else {
+      self.router.mark_cooldown(&self.url);
+    }
+  }
+}
+
+impl Drop for ProbeGuard {
+  fn drop(&mut self) {
+    if !self.settled {
+      self.router.mark_cooldown(&self.url);
+    }
+  }
+}
+
 #[derive(Debug)]
 struct RaceResult {
   url:        String,
@@ -313,32 +353,41 @@ impl Router {
     negative_ttl: Duration,
     tuning: RouterTuning,
   ) -> Self {
-    Self {
-      inner: Arc::new(RouterInner {
-        db,
-        prober,
-        route_ttl,
-        race_timeout,
-        negative_ttl,
-        upstreams,
-        narinfo_timeouts: RwLock::new(HashMap::new()),
-        upstream_keys: RwLock::new(HashMap::new()),
-        upstream_filters: RwLock::new(HashMap::new()),
-        upstream_nar_url_modes: RwLock::new(HashMap::new()),
-        upstream_on_unavailable: RwLock::new(HashMap::new()),
-        inflight: DashMap::new(),
-        lru: TtlCache::new(1024, route_ttl),
-        miss_lru: TtlCache::new(32_768, tuning.in_memory_negative_ttl),
-        built_at: TtlCache::new(4096, negative_ttl),
-        race_semaphore: Arc::new(Semaphore::new(
-          usize::try_from(tuning.max_concurrent_races).unwrap_or(64),
-        )),
-        per_upstream_limit: tuning.per_upstream_max_inflight,
-        upstream_semaphores: DashMap::new(),
-        upstream_cooldown: DashMap::new(),
-        upstream_cooldown_window: tuning.upstream_cooldown,
-      }),
-    }
+    let inner = Arc::new(RouterInner {
+      db,
+      prober,
+      route_ttl,
+      race_timeout,
+      negative_ttl,
+      upstreams,
+      narinfo_timeouts: RwLock::new(HashMap::new()),
+      upstream_keys: RwLock::new(HashMap::new()),
+      upstream_filters: RwLock::new(HashMap::new()),
+      upstream_nar_url_modes: RwLock::new(HashMap::new()),
+      upstream_on_unavailable: RwLock::new(HashMap::new()),
+      inflight: DashMap::new(),
+      lru: TtlCache::new(1024, route_ttl),
+      miss_lru: TtlCache::new(32_768, tuning.in_memory_negative_ttl),
+      built_at: TtlCache::new(4096, negative_ttl),
+      race_semaphore: Arc::new(Semaphore::new(
+        usize::try_from(tuning.max_concurrent_races).unwrap_or(64),
+      )),
+      per_upstream_limit: tuning.per_upstream_max_inflight,
+      upstream_semaphores: DashMap::new(),
+      upstream_cooldown: DashMap::new(),
+      upstream_cooldown_window: tuning.upstream_cooldown,
+    });
+    // Weak, since the prober is owned by the router it would call back into.
+    let router = Arc::downgrade(&inner);
+    inner.prober.set_removal_hook(move |url| {
+      if let Some(router) = router.upgrade() {
+        router.upstream_cooldown.remove(url);
+        router
+          .upstream_semaphores
+          .retain(|(upstream, _), _| upstream != url);
+      }
+    });
+    Self { inner }
   }
 
   /// # Errors
@@ -951,18 +1000,15 @@ impl Router {
     }
   }
 
-  #[cfg(test)]
-  fn cooldown_filtered_candidates(&self, candidates: &[String]) -> Vec<String> {
-    candidates
-      .iter()
-      .filter(|url| self.admits(url))
-      .cloned()
-      .collect()
-  }
-
   /// Whether a race may use `url`. The first caller to see an expired
   /// cooldown starts the probe.
   fn admits(&self, url: &str) -> bool {
+    let state = self.inner.upstream_cooldown.get(url).as_deref().copied();
+    match state {
+      None => return true,
+      Some(Cooldown::Until(until)) if until <= Instant::now() => {},
+      Some(_) => return false,
+    }
     let Entry::Occupied(mut entry) =
       self.inner.upstream_cooldown.entry(url.to_string())
     else {
@@ -1004,13 +1050,14 @@ impl Router {
   }
 
   fn spawn_probe(&self, url: String) {
-    let router = self.clone();
+    let probe = ProbeGuard::new(self.clone(), url);
     tokio::spawn(async move {
-      let timeout = router.narinfo_timeout(&url).await;
-      let reachable = router
+      let timeout = probe.router.narinfo_timeout(&probe.url).await;
+      let reachable = probe
+        .router
         .inner
         .upstreams
-        .get(&url)
+        .get(&probe.url)
         .send(
           Method::HEAD,
           "/nix-cache-info",
@@ -1019,15 +1066,7 @@ impl Router {
         )
         .await
         .map_or_else(|err| !err.upstream_unavailable(), |_| true);
-      if reachable {
-        router
-          .inner
-          .upstream_cooldown
-          .remove_if(&url, |_, state| matches!(state, Cooldown::Probing));
-        tracing::info!(upstream = url, "upstream reachable again");
-      } else {
-        router.mark_cooldown(&url);
-      }
+      probe.settle(reachable);
     });
   }
 
@@ -1568,6 +1607,23 @@ mod tests {
     store_path_name,
     wildcard_match,
   };
+
+  /// Per-upstream narinfo timeout for mock upstreams.
+  const TIMEOUT: Duration = Duration::from_millis(200);
+  /// Upper bound for a lookup that must not contact any upstream. Lookups that
+  /// do wait at least `TIMEOUT`.
+  const FAST: Duration = Duration::from_millis(150);
+
+  /// Polls `condition` every 10ms until it holds, for at most 2s.
+  async fn eventually(condition: impl Fn() -> bool) {
+    for _ in 0..200 {
+      if condition() {
+        return;
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert!(condition(), "condition did not hold within 2s");
+  }
 
   async fn make_router(cooldown: Duration) -> Router {
     make_router_with_upstreams(cooldown, &[]).await
@@ -2269,23 +2325,39 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn cooldown_filter_excludes_cooled_down_upstream() {
+  async fn probe_that_ends_without_a_verdict_restarts_cooldown() {
     let router = make_router(Duration::from_mins(1)).await;
-    let hot = "https://hot.example.com".to_string();
-    let cold = "https://cold.example.com".to_string();
-    router.mark_cooldown(&cold);
-    let result = router.cooldown_filtered_candidates(&[hot.clone(), cold]);
-    assert_eq!(result, vec![hot]);
+    let url = "https://cache.example.com";
+    router
+      .inner
+      .upstream_cooldown
+      .insert(url.to_string(), super::Cooldown::Probing);
+
+    drop(super::ProbeGuard::new(router.clone(), url.to_string()));
+
+    assert!(matches!(
+      router.inner.upstream_cooldown.get(url).as_deref(),
+      Some(super::Cooldown::Until(_))
+    ));
   }
 
   #[tokio::test]
-  async fn cooldown_filter_passes_all_when_none_cooled() {
+  async fn removed_upstream_leaves_no_router_state_behind() {
     let router = make_router(Duration::from_mins(1)).await;
-    let candidates = vec![
-      "https://a.example.com".to_string(),
-      "https://b.example.com".to_string(),
-    ];
-    assert_eq!(router.cooldown_filtered_candidates(&candidates), candidates);
+    let peer = spawn_mock(MockMode::Missing).await;
+    router.inner.prober.add_upstream(peer.url.clone(), 0).await;
+    router.mark_cooldown(&peer.url);
+    let _gate = router.upstream_gate(&peer.url, Hop::Client);
+
+    router.inner.prober.remove_upstream(&peer.url).await;
+
+    assert!(!router.inner.upstream_cooldown.contains_key(&peer.url));
+    assert!(
+      !router
+        .inner
+        .upstream_semaphores
+        .contains_key(&(peer.url.clone(), Hop::Client))
+    );
   }
 
   #[tokio::test]
@@ -2311,8 +2383,6 @@ mod tests {
     let gate = router.upstream_gate("https://cache.example.com", Hop::Client);
     assert_eq!(gate.available_permits(), 2);
   }
-
-  const FAST: Duration = Duration::from_millis(150);
 
   async fn timed_resolve(
     router: &Router,
@@ -2387,7 +2457,7 @@ mod tests {
     ));
     assert!(elapsed < FAST, "half-open request took {elapsed:?}");
 
-    sleep(Duration::from_millis(100)).await;
+    eventually(|| !router.in_cooldown(&upstream.url)).await;
     let (recovered, _) = timed_resolve(&router, "hash1", &candidates).await;
     assert_eq!(recovered.unwrap().url, upstream.url);
   }
@@ -2469,8 +2539,6 @@ mod tests {
     }
   }
 
-  const TIMEOUT: Duration = Duration::from_millis(200);
-
   #[tokio::test]
   async fn not_found_plus_unreachable_is_unavailable_until_it_recovers() {
     let missing = spawn_mock(MockMode::Missing).await;
@@ -2488,8 +2556,9 @@ mod tests {
 
     flaky.set_mode(MockMode::Present);
     sleep(Duration::from_millis(150)).await;
-    let _ = timed_resolve(&router, "hash0", &candidates).await;
-    sleep(Duration::from_millis(100)).await;
+    let (probing, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable)));
+    eventually(|| !router.in_cooldown(&flaky.url)).await;
 
     let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
     assert_eq!(result.unwrap().url, flaky.url);
