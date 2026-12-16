@@ -15,6 +15,7 @@ use ncro_config::{
   FilterField,
   FilterRule,
   NarUrlMode,
+  OnUnavailable,
   UpstreamConfig,
 };
 use ncro_db::{Db, DbError, RouteEntry};
@@ -62,6 +63,7 @@ pub trait RouterUpstream {
   fn filters(&self) -> &[FilterRule];
   fn nar_url_mode(&self) -> NarUrlMode;
   fn narinfo_timeout(&self) -> Option<Duration>;
+  fn on_unavailable(&self) -> OnUnavailable;
 }
 
 impl RouterUpstream for UpstreamConfig {
@@ -87,6 +89,10 @@ impl RouterUpstream for UpstreamConfig {
 
   fn narinfo_timeout(&self) -> Option<Duration> {
     self.narinfo_timeout.as_ref().map(|timeout| timeout.0)
+  }
+
+  fn on_unavailable(&self) -> OnUnavailable {
+    self.on_unavailable
   }
 }
 
@@ -196,6 +202,7 @@ struct RouterInner {
   upstream_keys:            RwLock<HashMap<String, Vec<String>>>,
   upstream_filters:         RwLock<HashMap<String, Vec<FilterRule>>>,
   upstream_nar_url_modes:   RwLock<HashMap<String, NarUrlMode>>,
+  skip_when_unavailable:    RwLock<HashSet<String>>,
   inflight:                 DashMap<String, Arc<Mutex<()>>>,
   lru:                      TtlCache<Arc<ResolveResult>>,
   miss_lru:                 TtlCache<()>,
@@ -237,16 +244,20 @@ enum CachedFilterCheck {
 }
 
 /// Outcome of racing a single priority group.
-#[derive(Debug)]
-enum RaceGroupError {
-  /// Every reachable upstream in the group returned a non-success status
-  /// (i.e. the path is not present in this group).
-  NotFound,
-  /// Every upstream in the group hit a network-level error; the path may
-  /// exist but the group is unreachable.
-  NetworkError,
-  /// The race deadline expired before any upstream responded.
-  Timeout,
+struct GroupOutcome {
+  winner:      Option<RaceResult>,
+  attempts:    u32,
+  /// Upstreams that did not answer: unreachable, or cut off by the deadline.
+  unavailable: Vec<String>,
+}
+
+enum RaceOutcome {
+  Won(ResolveResult),
+  /// No upstream that answered has the path. `confirmed` is false when a
+  /// `skip` upstream could not be asked, so the miss must not be remembered.
+  NotFound {
+    confirmed: bool,
+  },
 }
 
 enum RaceAttempt {
@@ -302,6 +313,7 @@ impl Router {
         upstream_keys: RwLock::new(HashMap::new()),
         upstream_filters: RwLock::new(HashMap::new()),
         upstream_nar_url_modes: RwLock::new(HashMap::new()),
+        skip_when_unavailable: RwLock::new(HashSet::new()),
         inflight: DashMap::new(),
         lru: TtlCache::new(1024, route_ttl),
         miss_lru: TtlCache::new(32_768, tuning.in_memory_negative_ttl),
@@ -340,8 +352,17 @@ impl Router {
       .register_upstream_nar_url_mode(url.clone(), upstream.nar_url_mode())
       .await;
     self
-      .register_upstream_narinfo_timeout(url, upstream.narinfo_timeout())
+      .register_upstream_narinfo_timeout(
+        url.clone(),
+        upstream.narinfo_timeout(),
+      )
       .await;
+    let mut skipped = self.inner.skip_when_unavailable.write().await;
+    match upstream.on_unavailable() {
+      OnUnavailable::Skip => skipped.insert(url),
+      OnUnavailable::Fail => skipped.remove(&url),
+    };
+    drop(skipped);
     Ok(())
   }
 
@@ -529,7 +550,7 @@ impl Router {
     }
 
     let race_start = Instant::now();
-    let result = self.race(store_hash, candidates, hop).await;
+    let outcome = self.race(store_hash, candidates, hop).await;
     let built_during_race = || {
       self
         .inner
@@ -540,7 +561,7 @@ impl Router {
 
     if hop == Hop::Client
       && !built_during_race()
-      && matches!(result, Err(RouterError::NotFound))
+      && matches!(outcome, Ok(RaceOutcome::NotFound { confirmed: true }))
     {
       self.inner.miss_lru.insert(store_hash.to_string(), ());
       let _ = self
@@ -560,7 +581,10 @@ impl Router {
       }
     }
 
-    result
+    match outcome? {
+      RaceOutcome::Won(result) => Ok(result),
+      RaceOutcome::NotFound { .. } => Err(RouterError::NotFound),
+    }
   }
 
   async fn resolve_cached(
@@ -677,17 +701,18 @@ impl Router {
     store_hash: &str,
     candidates: &[String],
     hop: Hop,
-  ) -> Result<ResolveResult, RouterError> {
+  ) -> Result<RaceOutcome, RouterError> {
     if candidates.is_empty() {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
     let effective_candidates = self.cooldown_filtered_candidates(candidates);
+    let mut unknown: Vec<String> = candidates
+      .iter()
+      .filter(|url| !effective_candidates.contains(url))
+      .cloned()
+      .collect();
     if effective_candidates.is_empty() {
-      ncro_metrics::get()
-        .narinfo_upstream_attempts_per_resolve
-        .with_label_values(&["unavailable"])
-        .observe(0.0);
-      return Err(RouterError::UpstreamUnavailable);
+      return self.decide_miss(&unknown, 0).await;
     }
     let _race_permit = if hop == Hop::Client {
       let wait_start = Instant::now();
@@ -718,80 +743,84 @@ impl Router {
       groups.entry(priority).or_default().push(url.clone());
     }
 
-    let mut any_not_found = false;
     let mut attempts_total = 0_u32;
     for (_priority, group) in groups {
       let mut group_candidates = group;
       while !group_candidates.is_empty() {
-        let (group_result, attempts) =
-          self.race_group(store_hash, &group_candidates, hop).await;
-        attempts_total += attempts;
-        match group_result {
-          Ok(winner) => {
-            let winner_url = winner.url.clone();
-            match self.commit_winner(winner, store_hash, hop).await {
-              Ok(CommitOutcome::Accepted(result)) => {
-                ncro_metrics::get()
-                  .narinfo_upstream_attempts_per_resolve
-                  .with_label_values(&["success"])
-                  .observe(f64::from(attempts_total));
-                return Ok(result);
-              },
-              Ok(CommitOutcome::Rejected) => {
-                any_not_found = true;
-                group_candidates.retain(|url| url != &winner_url);
-              },
-              Err(err) if commit_error_is_retryable(&err) => {
-                if commit_error_is_network_like(&err) {
-                  self.mark_cooldown(&winner_url);
-                } else {
-                  any_not_found = true;
-                }
-                tracing::warn!(
-                  upstream = &winner_url,
-                  store = store_hash,
-                  error = %Report::new(err),
-                  "narinfo winner could not be committed; trying next candidate"
-                );
-                group_candidates.retain(|url| url != &winner_url);
-              },
-              Err(err) => return Err(err),
+        let outcome = self.race_group(store_hash, &group_candidates, hop).await;
+        attempts_total += outcome.attempts;
+        let Some(winner) = outcome.winner else {
+          unknown.extend(outcome.unavailable);
+          break;
+        };
+        let winner_url = winner.url.clone();
+        match self.commit_winner(winner, store_hash, hop).await {
+          Ok(CommitOutcome::Accepted(result)) => {
+            ncro_metrics::get()
+              .narinfo_upstream_attempts_per_resolve
+              .with_label_values(&["success"])
+              .observe(f64::from(attempts_total));
+            return Ok(RaceOutcome::Won(result));
+          },
+          Ok(CommitOutcome::Rejected) => {
+            group_candidates.retain(|url| url != &winner_url);
+          },
+          Err(err) if commit_error_is_retryable(&err) => {
+            if commit_error_is_network_like(&err) {
+              self.mark_cooldown(&winner_url);
+              unknown.push(winner_url.clone());
             }
+            tracing::warn!(
+              upstream = &winner_url,
+              store = store_hash,
+              error = %Report::new(err),
+              "narinfo winner could not be committed; trying next candidate"
+            );
+            group_candidates.retain(|url| url != &winner_url);
           },
-          Err(RaceGroupError::NotFound) => {
-            any_not_found = true;
-            break;
-          },
-          // Try the next priority group on network error; those upstreams were
-          // unreachable so we cannot conclude the path is absent.
-          Err(RaceGroupError::NetworkError | RaceGroupError::Timeout) => break,
+          Err(err) => return Err(err),
         }
       }
     }
+    self.decide_miss(&unknown, attempts_total).await
+  }
+
+  /// Every candidate outside `unknown` answered that it cannot serve the
+  /// path. Absence is confirmed only if every candidate answered; an
+  /// unreachable `fail` upstream makes the whole lookup unavailable.
+  async fn decide_miss(
+    &self,
+    unknown: &[String],
+    attempts: u32,
+  ) -> Result<RaceOutcome, RouterError> {
+    let outcome = if unknown.is_empty() {
+      Ok(RaceOutcome::NotFound { confirmed: true })
+    } else {
+      let skipped = self.inner.skip_when_unavailable.read().await;
+      if unknown.iter().all(|url| skipped.contains(url)) {
+        Ok(RaceOutcome::NotFound { confirmed: false })
+      } else {
+        Err(RouterError::UpstreamUnavailable)
+      }
+    };
     ncro_metrics::get()
       .narinfo_upstream_attempts_per_resolve
-      .with_label_values(&[if any_not_found {
+      .with_label_values(&[if outcome.is_ok() {
         "not_found"
       } else {
         "unavailable"
       }])
-      .observe(f64::from(attempts_total));
-
-    if any_not_found {
-      Err(RouterError::NotFound)
-    } else {
-      Err(RouterError::UpstreamUnavailable)
-    }
+      .observe(f64::from(attempts));
+    outcome
   }
 
-  /// Race all upstreams in `group` in parallel. Returns the first winner or
-  /// a classification of the failure.
+  /// Race all upstreams in `group` in parallel until one has the path.
   async fn race_group(
     &self,
     store_hash: &str,
     group: &[String],
     hop: Hop,
-  ) -> (Result<RaceResult, RaceGroupError>, u32) {
+  ) -> GroupOutcome {
     let timeouts = self.inner.narinfo_timeouts.read().await.clone();
     let mut handles = JoinSet::new();
     for upstream in group {
@@ -825,8 +854,7 @@ impl Router {
     }
 
     let mut pending: HashSet<&str> = group.iter().map(String::as_str).collect();
-    let mut net_errs = 0usize;
-    let mut not_founds = 0usize;
+    let mut unavailable = Vec::new();
     let mut attempts = 0_u32;
     let deadline = time::sleep(self.inner.race_timeout);
     tokio::pin!(deadline);
@@ -857,18 +885,12 @@ impl Router {
                   Some(Ok(RaceAttempt::NetworkError { upstream })) => {
                       attempts += 1;
                       ncro_metrics::get().narinfo_upstream_attempts.inc();
-                      net_errs += 1;
                       self.mark_cooldown(&upstream);
+                      unavailable.push(upstream);
                   },
-                  Some(Ok(RaceAttempt::NotFound { .. })) => {
+                  Some(Ok(RaceAttempt::NotFound { .. }) | Err(_)) => {
                       attempts += 1;
                       ncro_metrics::get().narinfo_upstream_attempts.inc();
-                      not_founds += 1;
-                  },
-                  Some(Err(_)) => {
-                      attempts += 1;
-                      ncro_metrics::get().narinfo_upstream_attempts.inc();
-                      net_errs += 1;
                   },
                   None => break None,
               }
@@ -876,18 +898,13 @@ impl Router {
       }
     };
 
-    if let Some(winner) = winner {
-      return (Ok(winner), attempts);
-    }
-
-    // If there is no winner classify the failure so the caller can decide
-    // whether to try the next priority group.
-    if net_errs > 0 && not_founds == 0 {
-      (Err(RaceGroupError::NetworkError), attempts)
-    } else if not_founds > 0 {
-      (Err(RaceGroupError::NotFound), attempts)
-    } else {
-      (Err(RaceGroupError::Timeout), attempts)
+    // Requests cut off by the deadline, or whose task panicked, never
+    // answered.
+    unavailable.extend(pending.into_iter().map(str::to_string));
+    GroupOutcome {
+      winner,
+      attempts,
+      unavailable,
     }
   }
 
@@ -1472,7 +1489,7 @@ mod tests {
   use data_encoding::BASE64;
   use ed25519_compact::{KeyPair, Seed};
   use jiff::{SignedDuration, Timestamp};
-  use ncro_config::{HumanDuration, NarUrlMode, UpstreamConfig};
+  use ncro_config::{HumanDuration, NarUrlMode, OnUnavailable, UpstreamConfig};
   use ncro_db::{Db, RouteEntry};
   use ncro_health::Prober;
   use tokio::{
@@ -1623,6 +1640,7 @@ mod tests {
   enum MockMode {
     /// Accepts connections and never answers, like an unroutable host.
     Hang,
+    Missing,
     Present,
   }
 
@@ -1675,6 +1693,11 @@ mod tests {
             MockMode::Hang => {
               pending::<()>().await;
               return;
+            },
+            MockMode::Missing => {
+              "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: \
+               0\r\n\r\n"
+                .to_string()
             },
             MockMode::Present
               if request.starts_with("GET ")
@@ -2363,5 +2386,157 @@ mod tests {
     assert!(elapsed < FAST, "half-open requests took {elapsed:?}");
 
     eventually(|| dead.requests() == 2).await;
+  }
+
+  async fn miss_remembered(router: &Router, hash: &str) -> bool {
+    router.inner.miss_lru.get(hash).is_some()
+      || router.inner.db.is_negative(hash).await.unwrap()
+  }
+
+  fn skipped(config: UpstreamConfig) -> UpstreamConfig {
+    UpstreamConfig {
+      on_unavailable: OnUnavailable::Skip,
+      ..config
+    }
+  }
+
+  const TIMEOUT: Duration = Duration::from_millis(200);
+
+  #[tokio::test]
+  async fn not_found_plus_unreachable_is_unavailable_until_it_recovers() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let flaky = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_millis(100), &[
+      missing.config(TIMEOUT),
+      flaky.config(TIMEOUT),
+    ])
+    .await;
+    let candidates = [missing.url.clone(), flaky.url.clone()];
+
+    let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!miss_remembered(&router, "hash0").await);
+
+    flaky.set_mode(MockMode::Present);
+    sleep(Duration::from_millis(150)).await;
+    let _ = timed_resolve(&router, "hash0", &candidates).await;
+    sleep(Duration::from_millis(100)).await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert_eq!(result.unwrap().url, flaky.url);
+  }
+
+  #[tokio::test]
+  async fn not_found_plus_cooled_down_is_unavailable() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let cold = spawn_mock(MockMode::Present).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      cold.config(TIMEOUT),
+    ])
+    .await;
+    router.mark_cooldown(&cold.url);
+
+    let (result, _) =
+      timed_resolve(&router, "hash0", &[missing.url.clone(), cold.url.clone()])
+        .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!miss_remembered(&router, "hash0").await);
+  }
+
+  #[tokio::test]
+  async fn winner_get_network_error_then_not_found_is_unavailable() {
+    let failing = spawn_head_ok_get_drop_server().await;
+    let missing = spawn_mock(MockMode::Missing).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      UpstreamConfig {
+        url: failing.clone(),
+        ..Default::default()
+      },
+      missing.config(TIMEOUT),
+    ])
+    .await;
+
+    let (result, _) =
+      timed_resolve(&router, "hash0", &[failing, missing.url.clone()]).await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(!miss_remembered(&router, "hash0").await);
+  }
+
+  #[tokio::test]
+  async fn every_upstream_not_found_is_remembered() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let optional = spawn_mock(MockMode::Missing).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      skipped(optional.config(TIMEOUT)),
+    ])
+    .await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &[
+      missing.url.clone(),
+      optional.url.clone(),
+    ])
+    .await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(miss_remembered(&router, "hash0").await);
+  }
+
+  #[tokio::test]
+  async fn unreachable_skip_upstream_does_not_block_not_found() {
+    let missing = spawn_mock(MockMode::Missing).await;
+    let optional = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      missing.config(TIMEOUT),
+      skipped(optional.config(TIMEOUT)),
+    ])
+    .await;
+    let candidates = [missing.url.clone(), optional.url.clone()];
+
+    let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(!miss_remembered(&router, "hash0").await);
+
+    let (result, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(elapsed < FAST, "cooled-down skip upstream took {elapsed:?}");
+  }
+
+  #[tokio::test]
+  async fn all_skip_upstreams_down_is_not_found_without_remembering() {
+    let optional = spawn_mock(MockMode::Hang).await;
+    let router =
+      make_router_with_upstreams(Duration::from_mins(1), &[skipped(
+        optional.config(TIMEOUT),
+      )])
+      .await;
+    let candidates = [optional.url.clone()];
+
+    let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(!miss_remembered(&router, "hash0").await);
+
+    let (result, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
+    assert!(matches!(result, Err(RouterError::NotFound)));
+    assert!(elapsed < FAST, "cooled-down skip upstream took {elapsed:?}");
+    assert!(!miss_remembered(&router, "hash1").await);
+  }
+
+  #[tokio::test]
+  async fn unreachable_fail_upstream_wins_over_unreachable_skip_upstream() {
+    let required = spawn_mock(MockMode::Hang).await;
+    let optional = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      required.config(TIMEOUT),
+      skipped(optional.config(TIMEOUT)),
+    ])
+    .await;
+
+    let (result, _) = timed_resolve(&router, "hash0", &[
+      required.url.clone(),
+      optional.url.clone(),
+    ])
+    .await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
   }
 }
