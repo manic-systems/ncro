@@ -305,6 +305,12 @@ nix-shell -p hello \
 > upstream cache signing key to `nix.settings.trusted-public-keys`. The NixOS
 > module does this for configured `public_key` and `public_keys` values unless
 > `services.ncro.addUpstreamPublicKeys` is disabled.
+>
+> When `ncro` is your sole local substituter and fronts upstreams with mixed
+> compressed formats (such as `.nar.xz` and `.nar.zst`), consider setting
+> `nix.settings.narinfo-cache-positive-ttl = 0` (or matching `cache.ttl`) so Nix
+> does not pin a stale compressed `URL:` extension for its 30-day default after
+> upstream routes change.
 
 ## Verification
 
