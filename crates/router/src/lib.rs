@@ -373,6 +373,25 @@ impl Drop for InflightGuard<'_> {
   }
 }
 
+/// Compression accepted when resolving an upstream NAR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NarCompression<'a> {
+  Any,
+  Exact(&'a str),
+  NoneOrCompressed,
+}
+
+/// Resolved upstream path and compression metadata for a NAR fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamNar {
+  /// Upstream URL path with leading `/`, derived from the upstream narinfo.
+  pub path:        String,
+  /// Upstream narinfo `Compression:` value.
+  pub compression: String,
+  /// Uncompressed NAR byte size from `NarSize:`.
+  pub nar_size:    u64,
+}
+
 impl Router {
   /// Create a router backed by the database and health prober.
   #[must_use]
@@ -1206,28 +1225,20 @@ impl Router {
     CachedFilterCheck::Rejected
   }
 
-  /// Ask one upstream where it keeps the NAR for `store_hash`.
-  ///
-  /// A canonical path doesn't carry the upstream's layout, so retrying a
-  /// different upstream has to re-read its narinfo.
-  ///
-  /// The upstream's filters are enforced here so NAR fetches honour the same
-  /// allow/deny rules as narinfo resolution; a denied path is reported as
-  /// [`RouterError::NotFound`].
+  /// Ask one upstream where it keeps the NAR for `store_hash`, enforcing its
+  /// filters, `expected_narinfo`, and `compression`.
   ///
   /// # Errors
   ///
-  /// Returns [`RouterError::NotFound`] if the upstream does not have the path,
-  /// the path is rejected by the upstream's filters, or the upstream stores
-  /// the NAR in a compression other than `expected_compression`, or
-  /// propagates fetch, parse, and signature errors.
-  pub async fn upstream_nar_path(
+  /// Returns [`RouterError::NotFound`] if the upstream lacks a matching NAR or
+  /// filters it out, or propagates fetch, parse, and signature errors.
+  pub async fn upstream_nar(
     &self,
     upstream: &str,
     store_hash: &str,
     expected_narinfo: Option<&NarInfo>,
-    expected_compression: Option<&str>,
-  ) -> Result<String, RouterError> {
+    compression: NarCompression<'_>,
+  ) -> Result<UpstreamNar, RouterError> {
     let (_, parsed) = self
       .fetch_narinfo(upstream, store_hash, Hop::Client)
       .await?;
@@ -1239,34 +1250,49 @@ impl Router {
       );
       return Err(RouterError::NotFound);
     }
-    if let Some(expected) = expected_compression
-      && parsed.compression != expected
-    {
+    if parsed.url.is_empty() {
+      return Err(RouterError::NotFound);
+    }
+    let compression_ok = match compression {
+      NarCompression::Any => true,
+      NarCompression::Exact(expected) => parsed.compression == expected,
+      NarCompression::NoneOrCompressed => !parsed.compression.is_empty(),
+    };
+    if !compression_ok {
       tracing::debug!(
         upstream,
         store_hash,
         compression = parsed.compression,
-        expected,
         "nar compression differs from the requested extension"
       );
       return Err(RouterError::NotFound);
     }
-    if let Some(expected) = expected_narinfo
-      && (parsed.store_path != expected.store_path
-        || parsed.compression != expected.compression
-        || parsed.file_hash != expected.file_hash
-        || parsed.file_size != expected.file_size
-        || parsed.nar_hash != expected.nar_hash
-        || parsed.nar_size != expected.nar_size)
-    {
-      tracing::debug!(
-        upstream,
-        store_hash,
-        "nar metadata differs from routed narinfo"
-      );
-      return Err(RouterError::NotFound);
+    if let Some(expected) = expected_narinfo {
+      let same_nar = parsed.store_path == expected.store_path
+        && parsed.nar_hash == expected.nar_hash
+        && parsed.nar_size == expected.nar_size;
+      let same_file = parsed.compression == expected.compression
+        && parsed.file_hash == expected.file_hash
+        && parsed.file_size == expected.file_size;
+      let decompressing = compression == NarCompression::NoneOrCompressed
+        && expected.compression == "none"
+        && (expected.file_hash.is_empty()
+          || expected.file_hash == expected.nar_hash)
+        && (expected.file_size == 0 || expected.file_size == expected.nar_size);
+      if !same_nar || (!same_file && !decompressing) {
+        tracing::debug!(
+          upstream,
+          store_hash,
+          "nar metadata differs from routed narinfo"
+        );
+        return Err(RouterError::NotFound);
+      }
     }
-    Ok(format!("/{}", relative_nar_url(&parsed.url)))
+    Ok(UpstreamNar {
+      path:        format!("/{}", relative_nar_url(&parsed.url)),
+      compression: parsed.compression,
+      nar_size:    parsed.nar_size,
+    })
   }
 
   async fn fetch_narinfo(
@@ -1573,6 +1599,7 @@ mod tests {
     FilterRule,
     Hop,
     InflightGuard,
+    NarCompression,
     NarInfo,
     Router,
     RouterError,
@@ -2044,7 +2071,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn upstream_nar_path_rejected_by_filter_reports_not_found() {
+  async fn upstream_nar_rejected_by_filter_reports_not_found() {
     let upstream = spawn_narinfo_server(200, "unrelated-1.0").await;
     let router = make_router(Duration::from_mins(1)).await;
     router
@@ -2056,14 +2083,14 @@ mod tests {
       .await;
 
     let result = router
-      .upstream_nar_path(&upstream, "abc123", None, None)
+      .upstream_nar(&upstream, "abc123", None, NarCompression::Any)
       .await;
 
     assert!(matches!(result, Err(RouterError::NotFound)));
   }
 
   #[tokio::test]
-  async fn upstream_nar_path_allowed_by_filter_returns_path() {
+  async fn upstream_nar_allowed_by_filter_returns_path() {
     let upstream = spawn_narinfo_server(200, "zedless-0.1.0").await;
     let router = make_router(Duration::from_mins(1)).await;
     router
@@ -2074,12 +2101,69 @@ mod tests {
       }])
       .await;
 
-    let path = router
-      .upstream_nar_path(&upstream, "abc123", None, None)
+    let resolved = router
+      .upstream_nar(&upstream, "abc123", None, NarCompression::Any)
       .await
       .unwrap();
 
-    assert_eq!(path, "/nar/test.nar.xz");
+    assert_eq!(resolved.path, "/nar/test.nar.xz");
+  }
+
+  #[tokio::test]
+  async fn upstream_nar_decompress_matching() {
+    let upstream = spawn_narinfo_server(200, "hello-1.0").await;
+    let router = make_router(Duration::from_mins(1)).await;
+
+    for compression in
+      [NarCompression::Exact("none"), NarCompression::Exact("zstd")]
+    {
+      assert!(matches!(
+        router
+          .upstream_nar(&upstream, "abc123", None, compression)
+          .await,
+        Err(RouterError::NotFound)
+      ));
+    }
+
+    let matching = NarInfo {
+      store_path: "/nix/store/abc123-hello-1.0".to_string(),
+      url: "nar/abc123.nar".to_string(),
+      compression: "none".to_string(),
+      file_hash: "sha256:abc".to_string(),
+      file_size: 1,
+      nar_hash: "sha256:abc".to_string(),
+      nar_size: 1,
+      ..Default::default()
+    };
+    let resolved = router
+      .upstream_nar(
+        &upstream,
+        "abc123",
+        Some(&matching),
+        NarCompression::NoneOrCompressed,
+      )
+      .await
+      .unwrap();
+    assert_eq!(resolved.path, "/nar/test.nar.xz");
+    assert_eq!(resolved.compression, "xz");
+    assert_eq!(resolved.nar_size, 1);
+
+    let wrong_hash = NarInfo {
+      nar_hash: "sha256:different".to_string(),
+      file_hash: "sha256:different".to_string(),
+      ..matching
+    };
+    assert!(matches!(
+      router
+        .upstream_nar(
+          &upstream,
+          "abc123",
+          Some(&wrong_hash),
+          NarCompression::NoneOrCompressed,
+        )
+        .await,
+      Err(RouterError::NotFound)
+    ));
   }
 
   #[tokio::test]
