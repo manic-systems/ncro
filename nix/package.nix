@@ -7,6 +7,8 @@
   openssl,
   cacert,
   sqlite,
+  xz,
+  zstd,
   buildPackages,
   wild ? null,
 }: let
@@ -46,6 +48,8 @@ in
     buildInputs = [
       openssl
       sqlite
+      xz
+      zstd
     ];
 
     env =
@@ -56,6 +60,7 @@ in
 
         # Link nixpkgs c libs, no vendored copies.
         OPENSSL_NO_VENDOR = 1;
+        ZSTD_SYS_USE_PKG_CONFIG = 1;
       }
       // lib.optionalAttrs hasWild {
         RUSTFLAGS = "-Clinker=${clangExe} -Clink-arg=--ld-path=wild";

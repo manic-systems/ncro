@@ -1,10 +1,18 @@
 use std::{
-  collections::{BTreeMap, HashMap},
+  collections::{BTreeMap, HashMap, HashSet},
   io,
+  pin::Pin,
   sync::Arc,
   time::{Duration, Instant},
 };
 
+use async_compression::tokio::bufread::{
+  BrotliDecoder,
+  BzDecoder,
+  GzipDecoder,
+  XzDecoder,
+  ZstdDecoder,
+};
 use axum::{
   Router as AxumRouter,
   body::{Body, Bytes},
@@ -24,7 +32,7 @@ use axum::{
   response::{IntoResponse, Response},
   routing::get,
 };
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use misstep::Report;
 use ncro_config::{NarHedgingConfig, UpstreamConfig};
 use ncro_db::Db;
@@ -37,6 +45,7 @@ use ncro_narinfo::{
 use ncro_router::{
   HOP_HEADER,
   Hop,
+  NarCompression,
   Router,
   RouterError,
   compression_for_nar_url,
@@ -45,9 +54,11 @@ use ncro_router::{
 use ncro_upstream::{Backend, BackendError, Upstreams};
 use serde::Serialize;
 use tokio::{
+  io::AsyncRead,
   task::JoinSet,
   time::{Instant as TokioInstant, sleep_until, timeout},
 };
+use tokio_util::io::{ReaderStream, StreamReader};
 use tower_http::timeout::{RequestBodyTimeoutLayer, ResponseBodyTimeoutLayer};
 use url::Url;
 
@@ -692,11 +703,42 @@ fn realisation_response(
   with_provenance(out, upstream, route)
 }
 
+const DECOMPRESS_BUF_CAPACITY: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decompress {
+  Zstd,
+  Xz,
+  Gzip,
+  Bzip2,
+  Brotli,
+}
+
+impl Decompress {
+  fn from_compression(compression: &str) -> Option<Self> {
+    match compression {
+      "zstd" => Some(Self::Zstd),
+      "xz" => Some(Self::Xz),
+      "gzip" => Some(Self::Gzip),
+      "bzip2" => Some(Self::Bzip2),
+      "br" => Some(Self::Brotli),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NarTransfer {
+  Passthrough,
+  Decompress { codec: Decompress, nar_size: u64 },
+}
+
 #[derive(Clone)]
 struct NarCandidate {
   upstream: String,
   path:     String,
   route:    RouteKind,
+  transfer: NarTransfer,
 }
 
 fn spawn_nar_attempt(
@@ -717,6 +759,7 @@ fn spawn_nar_attempt(
         upstream: &candidate.upstream,
         path: &candidate.path,
         route: candidate.route,
+        transfer: candidate.transfer,
       }),
     )
     .await
@@ -819,70 +862,135 @@ fn hedge_allowed(state: &AppState, url: &str) -> bool {
     .is_none_or(|upstream| upstream.allow_hedging)
 }
 
-struct NarCandidates {
-  candidates: Vec<NarCandidate>,
-  unanswered: Vec<String>,
+enum NarTarget {
+  Direct(String),
+  Decompress {
+    path:     String,
+    codec:    Decompress,
+    nar_size: u64,
+  },
+  /// Compressed NAR whose URL ends in `.nar` (Attic) with no routed narinfo.
+  AmbiguousCompressed(String),
 }
 
-async fn hedge_candidates(
+struct NarCandidates {
+  direct:        Vec<NarCandidate>,
+  /// Decompression candidates in best-first priority/latency order.
+  decompress:    Vec<(i32, NarCandidate)>,
+  unanswered:    Vec<String>,
+  queried:       HashSet<String>,
+  ambiguous_nar: bool,
+}
+
+async fn resolve_nar_target(
+  state: &AppState,
+  upstream: &str,
+  store_hash: Option<&str>,
+  path: &str,
+  expected_narinfo: Option<&NarInfo>,
+  compression: NarCompression<'_>,
+) -> Result<NarTarget, RouterError> {
+  let Some(store_hash) = store_hash else {
+    return Ok(NarTarget::Direct(path.to_string()));
+  };
+  let resolved = state
+    .router
+    .upstream_nar(upstream, store_hash, expected_narinfo, compression)
+    .await?;
+  let compressed = compression == NarCompression::NoneOrCompressed
+    && resolved.compression != "none";
+  if !compressed {
+    return Ok(NarTarget::Direct(resolved.path));
+  }
+  // Attic names every NAR `.nar` regardless of compression.
+  if expected_narinfo.is_none()
+    && compression_for_nar_url(&resolved.path) == Some("none")
+  {
+    return Ok(NarTarget::AmbiguousCompressed(resolved.path));
+  }
+  let codec = Decompress::from_compression(&resolved.compression)
+    .ok_or(RouterError::NotFound)?;
+  Ok(NarTarget::Decompress {
+    path: resolved.path,
+    codec,
+    nar_size: resolved.nar_size,
+  })
+}
+
+async fn nar_candidates(
   state: &AppState,
   store_hash: Option<&str>,
   path: &str,
-  skip: &str,
+  skip: &HashSet<String>,
   include_hedging_opt_outs: bool,
   expected_narinfo: Option<&NarInfo>,
+  compression: NarCompression<'_>,
 ) -> NarCandidates {
   let mut by_priority = BTreeMap::<i32, Vec<UpstreamHealth>>::new();
   let mut unanswered = Vec::new();
+  let mut queried = HashSet::new();
   for health in state.prober.sorted_by_latency().await {
-    if health.url == skip {
+    if skip.contains(&health.url) {
       continue;
     }
     if !include_hedging_opt_outs && !hedge_allowed(state, &health.url) {
       continue;
     }
+    queried.insert(health.url.clone());
     if health.status == Status::Down {
       unanswered.push(health.url);
       continue;
     }
     by_priority.entry(health.priority).or_default().push(health);
   }
-  let expected_compression = compression_for_nar_url(path);
-  let mut candidates = Vec::new();
-  for group in by_priority.into_values() {
+  let mut direct = Vec::new();
+  let mut decompress = Vec::new();
+  let mut ambiguous_nar = false;
+  for (priority, group) in by_priority {
     for health in group {
-      let candidate_path = if let Some(store_hash) = store_hash {
-        match state
-          .router
-          .upstream_nar_path(
-            &health.url,
-            store_hash,
-            expected_narinfo,
-            expected_compression,
-          )
-          .await
-        {
-          Ok(candidate_path) => candidate_path,
-          Err(RouterError::Backend(_)) => {
-            unanswered.push(health.url);
-            continue;
-          },
-          Err(_) => continue,
-        }
-      } else {
-        path.to_string()
-      };
-      candidates.push(NarCandidate {
-        upstream: health.url,
-        path:     candidate_path,
-        route:    RouteKind::Hedge,
-      });
+      match resolve_nar_target(
+        state,
+        &health.url,
+        store_hash,
+        path,
+        expected_narinfo,
+        compression,
+      )
+      .await
+      {
+        Ok(NarTarget::Direct(candidate_path)) => {
+          direct.push(NarCandidate {
+            upstream: health.url,
+            path:     candidate_path,
+            route:    RouteKind::Hedge,
+            transfer: NarTransfer::Passthrough,
+          });
+        },
+        Ok(NarTarget::Decompress {
+          path: candidate_path,
+          codec,
+          nar_size,
+        }) => {
+          decompress.push((priority, NarCandidate {
+            upstream: health.url,
+            path:     candidate_path,
+            route:    RouteKind::Hedge,
+            transfer: NarTransfer::Decompress { codec, nar_size },
+          }));
+        },
+        Ok(NarTarget::AmbiguousCompressed(_)) => ambiguous_nar = true,
+        Err(RouterError::Backend(_)) => unanswered.push(health.url),
+        Err(_) => {},
+      }
     }
   }
-  candidates.reverse();
+  direct.reverse();
   NarCandidates {
-    candidates,
+    direct,
+    decompress,
     unanswered,
+    queried,
+    ambiguous_nar,
   }
 }
 
@@ -901,48 +1009,69 @@ async fn nar(
     .path_and_query()
     .map_or_else(|| req.uri().path(), PathAndQuery::as_str)
     .to_string();
+  let store_hash = store_hash_from_canonical_nar_url(&nar_url);
 
   let mut miss = NarMiss::Absent;
   let mut unanswered = Vec::new();
   let mut normal_attempted = false;
-  'routed: {
-    let Ok(Some(entry)) = state.db.get_route_by_nar_url(&nar_url).await else {
-      break 'routed;
-    };
-    if !entry.is_valid() {
-      break 'routed;
-    }
+  let mut routed_narinfo = None;
+  let mut tried_direct = Vec::new();
+  let mut queried = HashSet::new();
+  let mut retained_decompress = Vec::new();
+  let mut ambiguous_nar = false;
+  if let Ok(Some(entry)) = state.db.get_route_by_nar_url(&nar_url).await
+    && entry.is_valid()
+  {
     let upstream_path = if entry.upstream_nar_url.is_empty() {
-      &path_and_query
+      path_and_query.clone()
     } else {
-      &entry.upstream_nar_url
+      entry.upstream_nar_url
     };
-    let candidates = if let Some(Ok(expected_narinfo)) =
-      entry.narinfo_bytes.as_deref().map(NarInfo::parse)
-    {
-      let found = hedge_candidates(
+    routed_narinfo = entry
+      .narinfo_bytes
+      .as_deref()
+      .and_then(|bytes| NarInfo::parse(bytes).ok());
+    let candidates = if let Some(expected_narinfo) = routed_narinfo.as_ref() {
+      let compression =
+        if store_hash.is_some() && expected_narinfo.compression == "none" {
+          NarCompression::NoneOrCompressed
+        } else {
+          NarCompression::Exact(&expected_narinfo.compression)
+        };
+      let skip = HashSet::from([entry.upstream_url.clone()]);
+      let found = nar_candidates(
         &state,
-        store_hash_from_canonical_nar_url(&nar_url),
+        store_hash,
         &path_and_query,
-        &entry.upstream_url,
+        &skip,
         false,
-        Some(&expected_narinfo),
+        Some(expected_narinfo),
+        compression,
       )
       .await;
       unanswered.extend(found.unanswered);
-      found.candidates
+      queried.extend(found.queried);
+      retained_decompress = found.decompress;
+      found.direct
     } else {
       Vec::new()
     };
+    tried_direct.push((entry.upstream_url.clone(), upstream_path.clone()));
+    tried_direct.extend(
+      candidates
+        .iter()
+        .map(|c| (c.upstream.clone(), c.path.clone())),
+    );
     normal_attempted = true;
     match hedged_nar(
       Arc::clone(&state),
       req.method().clone(),
       req.headers().clone(),
       NarCandidate {
-        upstream: entry.upstream_url.clone(),
-        path:     upstream_path.clone(),
+        upstream: entry.upstream_url,
+        path:     upstream_path,
         route:    RouteKind::CacheHit,
+        transfer: NarTransfer::Passthrough,
       },
       candidates,
     )
@@ -953,50 +1082,167 @@ async fn nar(
     }
   }
 
-  if !normal_attempted {
-    let found = hedge_candidates(
+  // The routed narinfo is what the client was told, so it outranks the URL's
+  // extension.
+  let expected_compression = routed_narinfo.as_ref().map_or_else(
+    || compression_for_nar_url(&path_and_query),
+    |narinfo| Some(narinfo.compression.as_str()),
+  );
+  // Only uncompressed .nar has FileHash == NarHash across upstreams.
+  let allow_decompress =
+    store_hash.is_some() && expected_compression == Some("none");
+  let fallback_compression = if allow_decompress {
+    NarCompression::NoneOrCompressed
+  } else {
+    expected_compression.map_or(NarCompression::Any, NarCompression::Exact)
+  };
+
+  let mut fallback_target = None;
+  if !normal_attempted || allow_decompress {
+    let found = nar_candidates(
       &state,
-      store_hash_from_canonical_nar_url(&nar_url),
+      store_hash,
       &path_and_query,
-      "",
+      &queried,
       true,
-      None,
+      routed_narinfo.as_ref(),
+      fallback_compression,
     )
     .await;
     unanswered.extend(found.unanswered);
-    let mut candidates = found.candidates;
-    if let Some(mut initial) = candidates.pop() {
+    ambiguous_nar |= found.ambiguous_nar;
+    let mut direct = found.direct;
+    direct.retain(|c| {
+      !tried_direct
+        .iter()
+        .any(|(upstream, path)| *upstream == c.upstream && *path == c.path)
+    });
+    if let Some(mut initial) = direct.pop() {
       initial.route = RouteKind::Direct;
-      candidates.retain(|candidate| hedge_allowed(&state, &candidate.upstream));
+      direct.retain(|c| hedge_allowed(&state, &c.upstream));
       match hedged_nar(
         Arc::clone(&state),
         req.method().clone(),
         req.headers().clone(),
         initial,
-        candidates,
+        direct,
       )
       .await
       {
         Ok(resp) => return resp,
-        Err(direct_miss) => miss = direct_miss,
+        Err(NarMiss::Unknown) => miss = NarMiss::Unknown,
+        Err(NarMiss::Absent) => {},
+      }
+    }
+
+    retained_decompress.extend(found.decompress);
+    if !retained_decompress.is_empty() && !ambiguous_nar {
+      // Check fallback before decompressing an unrouted `.nar` in case an
+      // Attic fallback advertised it as compressed without storing a route.
+      if routed_narinfo.is_none()
+        && let Some(fallback) = &state.fallback_cache
+      {
+        let target = resolve_nar_target(
+          &state,
+          &fallback.url,
+          store_hash,
+          &path_and_query,
+          None,
+          fallback_compression,
+        )
+        .await;
+        if matches!(target, Ok(NarTarget::AmbiguousCompressed(_))) {
+          ambiguous_nar = true;
+        }
+        fallback_target = Some(target);
+      }
+      if !ambiguous_nar {
+        retained_decompress.sort_by_key(|(priority, _)| *priority);
+        let mut decompress: Vec<NarCandidate> = retained_decompress
+          .into_iter()
+          .rev()
+          .map(|(_, c)| c)
+          .collect();
+        if let Some(mut initial) = decompress.pop() {
+          initial.route = RouteKind::Direct;
+          decompress.retain(|c| hedge_allowed(&state, &c.upstream));
+          match hedged_nar(
+            Arc::clone(&state),
+            req.method().clone(),
+            req.headers().clone(),
+            initial,
+            decompress,
+          )
+          .await
+          {
+            Ok(resp) => return resp,
+            Err(NarMiss::Unknown) => miss = NarMiss::Unknown,
+            Err(NarMiss::Absent) => {},
+          }
+        }
       }
     }
   }
 
   if let Some(fallback) = &state.fallback_cache {
-    let attempt = timeout(
-      state.nar_timeout(&fallback.url),
-      try_nar_upstream(NarUpstreamRequest {
-        backend:  &state.backends.get(&fallback.url),
-        method:   req.method().clone(),
-        headers:  req.headers(),
-        upstream: &fallback.url,
-        path:     &path_and_query,
-        route:    RouteKind::Fallback,
-      }),
-    )
-    .await
-    .unwrap_or(NarAttempt::Failed);
+    let target = match fallback_target {
+      Some(target) => target,
+      None => {
+        resolve_nar_target(
+          &state,
+          &fallback.url,
+          store_hash,
+          &path_and_query,
+          routed_narinfo.as_ref(),
+          fallback_compression,
+        )
+        .await
+      },
+    };
+    let attempt = match target {
+      Ok(
+        NarTarget::Direct(fallback_path)
+        | NarTarget::AmbiguousCompressed(fallback_path),
+      ) => {
+        timeout(
+          state.nar_timeout(&fallback.url),
+          try_nar_upstream(NarUpstreamRequest {
+            backend:  &state.backends.get(&fallback.url),
+            method:   req.method().clone(),
+            headers:  req.headers(),
+            upstream: &fallback.url,
+            path:     &fallback_path,
+            route:    RouteKind::Fallback,
+            transfer: NarTransfer::Passthrough,
+          }),
+        )
+        .await
+        .unwrap_or(NarAttempt::Failed)
+      },
+      Ok(NarTarget::Decompress { .. }) if ambiguous_nar => NarAttempt::Missing,
+      Ok(NarTarget::Decompress {
+        path: fallback_path,
+        codec,
+        nar_size,
+      }) => {
+        timeout(
+          state.nar_timeout(&fallback.url),
+          try_nar_upstream(NarUpstreamRequest {
+            backend:  &state.backends.get(&fallback.url),
+            method:   req.method().clone(),
+            headers:  req.headers(),
+            upstream: &fallback.url,
+            path:     &fallback_path,
+            route:    RouteKind::Fallback,
+            transfer: NarTransfer::Decompress { codec, nar_size },
+          }),
+        )
+        .await
+        .unwrap_or(NarAttempt::Failed)
+      },
+      Err(RouterError::Backend(_)) => NarAttempt::Failed,
+      Err(_) => NarAttempt::Missing,
+    };
     match attempt {
       NarAttempt::Served(resp) => return resp,
       NarAttempt::Missing => {},
@@ -1103,6 +1349,29 @@ struct NarUpstreamRequest<'a> {
   upstream: &'a str,
   path:     &'a str,
   route:    RouteKind,
+  transfer: NarTransfer,
+}
+
+fn decompress_stream(
+  codec: Decompress,
+  resp: reqwest::Response,
+) -> ReaderStream<Pin<Box<dyn AsyncRead + Send>>> {
+  let reader = StreamReader::new(resp.bytes_stream().map_err(io::Error::other));
+  macro_rules! multi {
+    ($dec:ident) => {{
+      let mut d = $dec::new(reader);
+      d.multiple_members(true);
+      Box::pin(d) as Pin<Box<dyn AsyncRead + Send>>
+    }};
+  }
+  let decoder = match codec {
+    Decompress::Zstd => multi!(ZstdDecoder),
+    Decompress::Xz => multi!(XzDecoder),
+    Decompress::Gzip => multi!(GzipDecoder),
+    Decompress::Bzip2 => multi!(BzDecoder),
+    Decompress::Brotli => Box::pin(BrotliDecoder::new(reader)),
+  };
+  ReaderStream::with_capacity(decoder, DECOMPRESS_BUF_CAPACITY)
 }
 
 enum NarAttempt {
@@ -1136,17 +1405,24 @@ async fn try_nar_upstream(req: NarUpstreamRequest<'_>) -> NarAttempt {
     upstream,
     path,
     route,
+    transfer,
   } = req;
   let head = method == Method::HEAD;
-  let resp = match backend
-    .send(method, path, forwarded_headers(headers, None), None)
-    .await
-  {
+  let req_headers = match transfer {
+    NarTransfer::Decompress { .. } => {
+      headers
+        .get(&ACCEPT)
+        .map(|v| HeaderMap::from_iter([(ACCEPT, v.clone())]))
+        .unwrap_or_default()
+    },
+    NarTransfer::Passthrough => forwarded_headers(headers, None),
+  };
+  let resp = match backend.send(method, path, req_headers, None).await {
     Ok(Some(resp)) => resp,
     Ok(None) => return NarAttempt::Missing,
     Err(_) => return NarAttempt::Failed,
   };
-  nar_response(resp, head)
+  nar_response(resp, head, upstream, path, transfer)
     .await
     .map_or(NarAttempt::Failed, |response| {
       NarAttempt::Served(with_provenance(response, upstream, route))
@@ -1155,12 +1431,47 @@ async fn try_nar_upstream(req: NarUpstreamRequest<'_>) -> NarAttempt {
 
 /// Waits for the first body chunk, so an upstream that fails before sending
 /// any data counts as failed rather than served.
-async fn nar_response(resp: reqwest::Response, head: bool) -> Option<Response> {
-  let builder = response_builder(&resp)?;
+async fn nar_response(
+  resp: reqwest::Response,
+  head: bool,
+  upstream: &str,
+  path: &str,
+  transfer: NarTransfer,
+) -> Option<Response> {
+  let builder = match transfer {
+    NarTransfer::Decompress { codec, nar_size } => {
+      // Skip non-200 or HTTP-encoded bodies before raw NAR decompression.
+      if resp.status() != StatusCode::OK
+        || resp
+          .headers()
+          .get("content-encoding")
+          .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+      {
+        return None;
+      }
+      tracing::debug!(upstream, path, ?codec, "decompressing NAR");
+      let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-nix-nar");
+      if nar_size > 0 {
+        builder = builder.header("content-length", nar_size);
+      }
+      builder
+    },
+    NarTransfer::Passthrough => response_builder(&resp)?,
+  };
   if head {
     return builder.body(Body::empty()).ok();
   }
-  let mut stream = Box::pin(resp.bytes_stream().map_err(io::Error::other));
+  let mut stream: Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>> =
+    match transfer {
+      NarTransfer::Decompress { codec, .. } => {
+        Box::pin(decompress_stream(codec, resp))
+      },
+      NarTransfer::Passthrough => {
+        Box::pin(resp.bytes_stream().map_err(io::Error::other))
+      },
+    };
   let first = stream.try_next().await.ok()??;
   builder
     .body(Body::from_stream(
@@ -1235,16 +1546,39 @@ fn response_builder(resp: &reqwest::Response) -> Option<ResponseBuilder> {
 
 #[cfg(test)]
 mod tests {
-  use std::time::{Duration, Instant};
-
-  use axum::{
-    body::Body,
-    http::{HeaderValue, Response},
+  use std::{
+    sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
   };
-  use ncro_health::{Status, UpstreamHealth};
+
+  use async_compression::tokio::write::{GzipEncoder, XzEncoder, ZstdEncoder};
+  use axum::{
+    Router as AxumRouter,
+    body::Body,
+    http::{HeaderMap, HeaderValue, Response, StatusCode},
+    response::IntoResponse,
+    routing::get,
+  };
+  use jiff::{SignedDuration, Timestamp};
+  use misstep::Result as TestResult;
+  use ncro_config::{NarHedgingConfig, UpstreamConfig};
+  use ncro_db::{Db, RouteEntry};
+  use ncro_health::{Prober, Status, UpstreamHealth};
+  use ncro_router::{Router, RouterTuning};
+  use ncro_upstream::Upstreams;
+  use reqwest::Client;
+  use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+  };
 
   use super::{
+    AppConfig,
     RouteKind,
+    app,
     cache_info_body,
     overall_status,
     upstream_status_full,
@@ -1353,6 +1687,563 @@ mod tests {
     let full = upstream_status_full(h, now, "http", false);
     assert_eq!(full.last_probe_secs_ago, Some(5));
   }
+
+  const TEST_HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+
+  async fn encode<W: AsyncWrite + Unpin>(
+    mut enc: W,
+    input: &[u8],
+  ) -> TestResult<W> {
+    enc.write_all(input).await?;
+    enc.shutdown().await?;
+    Ok(enc)
+  }
+
+  async fn spawn_router(router: AxumRouter) -> TestResult<String> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    tokio::spawn(async move {
+      let _ = axum::serve(listener, router).await;
+    });
+    Ok(format!("http://{addr}"))
+  }
+
+  fn sample_narinfo(
+    url: &str,
+    compression: &str,
+    nar_size: usize,
+    file_size: usize,
+  ) -> String {
+    let file_hash = if compression == "none" {
+      "sha256:narhash"
+    } else {
+      "sha256:filehash"
+    };
+    format!(
+      "StorePath: /nix/store/{TEST_HASH}-hello\nURL: {url}\nCompression: \
+       {compression}\nFileHash: {file_hash}\nFileSize: {file_size}\nNarHash: \
+       sha256:narhash\nNarSize: {nar_size}\nReferences: \n"
+    )
+  }
+
+  async fn spawn_mock_upstream(
+    path: &'static str,
+    compression: &str,
+    nar_size: usize,
+    body: Vec<u8>,
+    forbid_range: bool,
+    hits: Option<Arc<AtomicUsize>>,
+  ) -> TestResult<String> {
+    let info = sample_narinfo(
+      path.trim_start_matches('/'),
+      compression,
+      nar_size,
+      body.len(),
+    );
+    let nar = move |headers: HeaderMap| {
+      let (body, hits) = (body.clone(), hits.clone());
+      async move {
+        if let Some(hits) = hits {
+          hits.fetch_add(1, Ordering::Relaxed);
+        }
+        if forbid_range && headers.contains_key("range") {
+          return StatusCode::BAD_REQUEST.into_response();
+        }
+        (
+          StatusCode::OK,
+          [("content-type", "application/x-nix-nar")],
+          body,
+        )
+          .into_response()
+      }
+    };
+    spawn_router(
+      AxumRouter::new()
+        .route(
+          &format!("/{TEST_HASH}.narinfo"),
+          get(move || {
+            async move {
+              (
+                StatusCode::OK,
+                [("content-type", "text/x-nix-narinfo")],
+                info,
+              )
+            }
+          }),
+        )
+        .route(path, get(nar).head(|| async { StatusCode::OK })),
+    )
+    .await
+  }
+
+  fn upstream(url: String, priority: i32) -> UpstreamConfig {
+    UpstreamConfig {
+      url,
+      priority,
+      ..Default::default()
+    }
+  }
+
+  async fn spawn_test_server(
+    upstreams: Vec<UpstreamConfig>,
+    fallback_cache: Option<UpstreamConfig>,
+  ) -> TestResult<(String, Db)> {
+    let db = Db::open(":memory:", 1000, Duration::from_secs(5)).await?;
+    let backends = Upstreams::new()?;
+    for u in upstreams.iter().chain(fallback_cache.iter()) {
+      backends.register(u);
+    }
+    let prober = Prober::new(0.3, backends.clone());
+    prober.init_upstreams(&upstreams).await;
+    let router = Router::new(
+      db.clone(),
+      prober.clone(),
+      backends.clone(),
+      Duration::from_hours(1),
+      Duration::from_secs(5),
+      Duration::from_mins(10),
+      RouterTuning {
+        max_concurrent_races:      4,
+        per_upstream_max_inflight: 2,
+        in_memory_negative_ttl:    Duration::from_mins(5),
+        upstream_cooldown:         Duration::from_secs(30),
+      },
+    );
+    let server = app(router, prober, db.clone(), backends, AppConfig {
+      upstreams,
+      fallback_cache,
+      nar_hedging: NarHedgingConfig::default(),
+      cache_priority: 20,
+      want_mass_query: true,
+      read_timeout: Duration::from_secs(5),
+      write_timeout: Duration::from_secs(5),
+    });
+    Ok((spawn_router(server).await?, db))
+  }
+
+  fn route_entry(
+    upstream_url: String,
+    upstream_nar_url: &str,
+    compression: &str,
+    nar_size: usize,
+    file_size: usize,
+  ) -> RouteEntry {
+    let now = Timestamp::now();
+    RouteEntry {
+      store_path: TEST_HASH.to_string(),
+      upstream_url,
+      latency_ms: 1.0,
+      latency_ema: 1.0,
+      last_verified: now,
+      query_count: 1,
+      failure_count: 0,
+      ttl: now + SignedDuration::from_hours(1),
+      nar_hash: "sha256:narhash".to_string(),
+      nar_size: nar_size as u64,
+      nar_url: format!("nar/{TEST_HASH}.nar"),
+      upstream_nar_url: upstream_nar_url.to_string(),
+      narinfo_bytes: Some(
+        sample_narinfo(
+          upstream_nar_url.trim_start_matches('/'),
+          compression,
+          nar_size,
+          file_size,
+        )
+        .into_bytes(),
+      ),
+    }
+  }
+
+  #[tokio::test]
+  async fn nar_uncompressed_miss_decompresses_zstd_and_rejects_mismatch()
+  -> TestResult<()> {
+    let payload = b"nix-archive-header-and-payload-bytes-0123456789";
+    let (a, b) = payload.split_at(payload.len() / 2);
+    let mut compressed =
+      encode(ZstdEncoder::new(Vec::new()), a).await?.into_inner();
+    compressed.extend_from_slice(
+      &encode(ZstdEncoder::new(Vec::new()), b).await?.into_inner(),
+    );
+    let up = spawn_mock_upstream(
+      "/nar/blob.nar.zst",
+      "zstd",
+      payload.len(),
+      compressed,
+      false,
+      None,
+    )
+    .await?;
+    let (server, _db) = spawn_test_server(vec![upstream(up, 10)], None).await?;
+
+    let client = Client::new();
+    let len = payload.len().to_string();
+    let head = client
+      .head(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()["content-length"], len.as_str());
+
+    let resp = client
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/x-nix-nar");
+    assert_eq!(resp.headers()["content-length"], len.as_str());
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+
+    let wrong = client
+      .get(format!("{server}/nar/{TEST_HASH}.nar.xz"))
+      .send()
+      .await?;
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn nar_uncompressed_stale_route_falls_back_to_xz_without_range()
+  -> TestResult<()> {
+    let payload = b"uncompressed-nar-body-for-stale-route-test";
+    let compressed = encode(XzEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let dead = spawn_router(AxumRouter::new()).await?;
+    let xz = spawn_mock_upstream(
+      "/nar/blob.nar.xz",
+      "xz",
+      payload.len(),
+      compressed,
+      true,
+      None,
+    )
+    .await?;
+    let (server, db) = spawn_test_server(
+      vec![upstream(dead.clone(), 1), UpstreamConfig {
+        allow_hedging: false,
+        ..upstream(xz, 10)
+      }],
+      None,
+    )
+    .await?;
+
+    db.set_route(&route_entry(
+      dead,
+      "/nar/old.nar",
+      "none",
+      payload.len(),
+      payload.len(),
+    ))
+    .await?;
+
+    let resp = Client::new()
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .header("range", "bytes=0-10")
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn nar_uncompressed_prefers_direct_and_decompresses_fallback()
+  -> TestResult<()> {
+    let payload = b"direct-beats-decompression";
+    let zstd = encode(ZstdEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let zstd_hits = Arc::new(AtomicUsize::new(0));
+    let zstd_up = spawn_mock_upstream(
+      "/nar/blob.nar.zst",
+      "zstd",
+      payload.len(),
+      zstd,
+      false,
+      Some(Arc::clone(&zstd_hits)),
+    )
+    .await?;
+    let direct_up = spawn_mock_upstream(
+      "/nar/direct.nar",
+      "none",
+      payload.len(),
+      payload.to_vec(),
+      false,
+      None,
+    )
+    .await?;
+    let (server, _db) = spawn_test_server(
+      vec![upstream(zstd_up, 1), upstream(direct_up, 10)],
+      None,
+    )
+    .await?;
+    let resp = Client::new()
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+    assert_eq!(zstd_hits.load(Ordering::Relaxed), 0);
+
+    let gzip = encode(GzipEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let fallback = spawn_mock_upstream(
+      "/nar/blob.nar.gz",
+      "gzip",
+      payload.len(),
+      gzip,
+      false,
+      None,
+    )
+    .await?;
+    let (server, _db) =
+      spawn_test_server(Vec::new(), Some(upstream(fallback, 100))).await?;
+    let resp = Client::new()
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-ncro-route"], "fallback");
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+    Ok(())
+  }
+
+  /// Attic publishes `nar/<store-hash>.nar` for every compression.
+  const ATTIC_NAR: &str = "/nar/0123456789abcdfghijklmnpqrsvwxyz.nar";
+
+  async fn spawn_attic(payload: &[u8]) -> TestResult<(String, Vec<u8>)> {
+    let zstd = encode(ZstdEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let url = spawn_mock_upstream(
+      ATTIC_NAR,
+      "zstd",
+      payload.len(),
+      zstd.clone(),
+      false,
+      None,
+    )
+    .await?;
+    Ok((url, zstd))
+  }
+
+  #[tokio::test]
+  async fn unrouted_compressed_nar_named_nar_is_never_decompressed()
+  -> TestResult<()> {
+    let (attic, zstd) = spawn_attic(b"attic-nar").await?;
+
+    let (server, _db) =
+      spawn_test_server(Vec::new(), Some(upstream(attic.clone(), 100))).await?;
+    let resp = Client::new()
+      .get(format!("{server}{ATTIC_NAR}"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await?, zstd);
+
+    let (server, _db) =
+      spawn_test_server(vec![upstream(attic, 10)], None).await?;
+    let resp = Client::new()
+      .get(format!("{server}{ATTIC_NAR}"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn routed_narinfo_decides_whether_a_nar_is_decompressed()
+  -> TestResult<()> {
+    let payload = b"attic-nar";
+    let (attic, zstd) = spawn_attic(payload).await?;
+    let dead = spawn_router(AxumRouter::new()).await?;
+    let as_upstream = (
+      vec![upstream(dead.clone(), 1), upstream(attic.clone(), 10)],
+      None,
+    );
+    let as_fallback =
+      (vec![upstream(dead.clone(), 1)], Some(upstream(attic, 100)));
+
+    for (upstreams, fallback) in [as_upstream, as_fallback] {
+      let (server, db) = spawn_test_server(upstreams, fallback).await?;
+      for (compression, body) in [("zstd", &zstd[..]), ("none", &payload[..])] {
+        db.set_route(&route_entry(
+          dead.clone(),
+          ATTIC_NAR,
+          compression,
+          payload.len(),
+          body.len(),
+        ))
+        .await?;
+        let resp = Client::new()
+          .get(format!("{server}{ATTIC_NAR}"))
+          .send()
+          .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.bytes().await?, body);
+      }
+    }
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn moved_uncompressed_nar_is_retried_at_its_new_url() -> TestResult<()>
+  {
+    let payload = b"moved-nar";
+    let source = spawn_mock_upstream(
+      "/nar/new.nar",
+      "none",
+      payload.len(),
+      payload.to_vec(),
+      false,
+      None,
+    )
+    .await?;
+    let (server, db) =
+      spawn_test_server(vec![upstream(source.clone(), 10)], None).await?;
+    db.set_route(&route_entry(
+      source,
+      "/nar/old.nar",
+      "none",
+      payload.len(),
+      payload.len(),
+    ))
+    .await?;
+
+    let resp = Client::new()
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn unrouted_attic_blocks_decompression_from_competing_upstreams()
+  -> TestResult<()> {
+    let payload = b"attic-competing-nar";
+    let (attic, zstd) = spawn_attic(payload).await?;
+    let xz = encode(XzEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let normal_xz = spawn_mock_upstream(
+      "/nar/blob.nar.xz",
+      "xz",
+      payload.len(),
+      xz,
+      false,
+      None,
+    )
+    .await?;
+
+    // Attic fallback + normal .xz upstream: serve Attic zstd passthrough.
+    let (server, _db) = spawn_test_server(
+      vec![upstream(normal_xz.clone(), 10)],
+      Some(upstream(attic.clone(), 100)),
+    )
+    .await?;
+    let resp = Client::new()
+      .get(format!("{server}{ATTIC_NAR}"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["x-ncro-route"], "fallback");
+    assert_eq!(resp.bytes().await?, zstd);
+
+    // Competing normal Attic + normal .xz upstream: refuse to guess.
+    let (server, _db) = spawn_test_server(
+      vec![upstream(normal_xz.clone(), 1), upstream(attic.clone(), 10)],
+      None,
+    )
+    .await?;
+    let resp = Client::new()
+      .get(format!("{server}{ATTIC_NAR}"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // Normal Attic upstream + .xz fallback: do not decompress fallback either.
+    let (server, _db) = spawn_test_server(
+      vec![upstream(attic, 10)],
+      Some(upstream(normal_xz, 100)),
+    )
+    .await?;
+    let resp = Client::new()
+      .get(format!("{server}{ATTIC_NAR}"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    Ok(())
+  }
+
+  #[tokio::test]
+  async fn failed_routed_uncompressed_nar_fetches_candidate_narinfo_once()
+  -> TestResult<()> {
+    let payload = b"single-narinfo-lookup";
+    let zstd = encode(ZstdEncoder::new(Vec::new()), payload)
+      .await?
+      .into_inner();
+    let narinfo_hits = Arc::new(AtomicUsize::new(0));
+    let info =
+      sample_narinfo("nar/blob.nar.zst", "zstd", payload.len(), zstd.len());
+    let hits = Arc::clone(&narinfo_hits);
+    let zstd_up = spawn_router(
+      AxumRouter::new()
+        .route(
+          &format!("/{TEST_HASH}.narinfo"),
+          get(move || {
+            let (hits, info) = (Arc::clone(&hits), info.clone());
+            async move {
+              hits.fetch_add(1, Ordering::Relaxed);
+              (
+                StatusCode::OK,
+                [("content-type", "text/x-nix-narinfo")],
+                info,
+              )
+            }
+          }),
+        )
+        .route(
+          "/nar/blob.nar.zst",
+          get(move || {
+            let body = zstd.clone();
+            async move {
+              (
+                StatusCode::OK,
+                [("content-type", "application/x-nix-nar")],
+                body,
+              )
+            }
+          }),
+        ),
+    )
+    .await?;
+    let dead = spawn_router(AxumRouter::new()).await?;
+    let (server, db) = spawn_test_server(
+      vec![upstream(dead.clone(), 1), upstream(zstd_up, 10)],
+      None,
+    )
+    .await?;
+    db.set_route(&route_entry(
+      dead,
+      "/nar/old.nar",
+      "none",
+      payload.len(),
+      payload.len(),
+    ))
+    .await?;
+
+    let resp = Client::new()
+      .get(format!("{server}/nar/{TEST_HASH}.nar"))
+      .send()
+      .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.bytes().await?.as_ref(), payload);
+    assert_eq!(narinfo_hits.load(Ordering::Relaxed), 1);
+    Ok(())
+  }
 }
 
 #[cfg(test)]
@@ -1418,6 +2309,17 @@ mod status_tests {
       Reply::Answer(500, String::new())
     } else {
       has_narinfo(line)
+    }
+  }
+
+  fn zstd_nar_fails(line: &str) -> Reply {
+    if line.contains(".narinfo ") {
+      let narinfo = narinfo()
+        .replace(".nar\n", ".nar.zst\n")
+        .replace("Compression: none", "Compression: zstd");
+      Reply::Answer(200, narinfo)
+    } else {
+      Reply::Answer(500, String::new())
     }
   }
 
@@ -1602,6 +2504,22 @@ mod status_tests {
       ncro.prober.record_failure(&down).await;
     }
     assert_eq!(ncro.get(&format!("/nar/{HASH}.nar.xz")).await.0, 502);
+  }
+
+  #[tokio::test]
+  async fn nar_is_unavailable_when_decompression_source_or_fallback_fails() {
+    let missing = spawn_upstream(missing).await;
+    let failing = spawn_upstream(failing).await;
+    let zstd = spawn_upstream(zstd_nar_fails).await;
+    let nar = format!("/nar/{HASH}.nar");
+
+    let ncro =
+      Ncro::start(vec![upstream(&zstd)], Some(upstream(&missing))).await;
+    assert_eq!(ncro.get(&nar).await.0, 502);
+
+    let ncro =
+      Ncro::start(vec![upstream(&missing)], Some(upstream(&failing))).await;
+    assert_eq!(ncro.get(&nar).await.0, 502);
   }
 
   #[tokio::test]
