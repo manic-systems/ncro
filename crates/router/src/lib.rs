@@ -266,14 +266,28 @@ impl ProbeGuard {
   fn settle(mut self, reachable: bool) {
     self.settled = true;
     if reachable {
-      self
+      if self
         .router
         .inner
         .upstream_cooldown
-        .remove_if(&self.url, |_, state| matches!(state, Cooldown::Probing));
-      tracing::info!(upstream = self.url, "upstream reachable again");
+        .remove_if(&self.url, |_, state| matches!(state, Cooldown::Probing))
+        .is_some()
+      {
+        tracing::info!(upstream = self.url, "upstream reachable again");
+      }
     } else {
-      self.router.mark_cooldown(&self.url);
+      self.restart_cooldown();
+    }
+  }
+
+  fn restart_cooldown(&self) {
+    if let Entry::Occupied(mut entry) =
+      self.router.inner.upstream_cooldown.entry(self.url.clone())
+      && matches!(*entry.get(), Cooldown::Probing)
+    {
+      entry.insert(Cooldown::Until(
+        Instant::now() + self.router.inner.upstream_cooldown_window,
+      ));
     }
   }
 }
@@ -281,7 +295,7 @@ impl ProbeGuard {
 impl Drop for ProbeGuard {
   fn drop(&mut self) {
     if !self.settled {
-      self.router.mark_cooldown(&self.url);
+      self.restart_cooldown();
     }
   }
 }
@@ -697,7 +711,8 @@ impl Router {
       return None;
     }
     let health = self.inner.prober.get_health(&entry.upstream_url).await;
-    if health.as_ref().is_some_and(|h| h.status == Status::Down) {
+    let admitted = self.admits(&entry.upstream_url);
+    if health.as_ref().is_some_and(|h| h.status == Status::Down) || !admitted {
       return None;
     }
     match self
@@ -1176,6 +1191,10 @@ impl Router {
       && self.upstream_allows_narinfo(upstream, &narinfo).await
     {
       return CachedFilterCheck::Cached;
+    }
+
+    if !self.admits(upstream) {
+      return CachedFilterCheck::Rejected;
     }
 
     if let Ok((Some(body), parsed)) =
@@ -2318,6 +2337,60 @@ mod tests {
         .upstream_semaphores
         .contains_key(&(peer.url.clone(), Hop::Client))
     );
+  }
+
+  #[tokio::test]
+  async fn removed_upstream_is_not_readded_when_probe_finishes() {
+    let router = make_router(Duration::from_mins(1)).await;
+    let peer = spawn_mock(MockMode::Missing).await;
+    router.inner.prober.add_upstream(peer.url.clone(), 0).await;
+    router
+      .inner
+      .upstream_cooldown
+      .insert(peer.url.clone(), super::Cooldown::Probing);
+    let guard = super::ProbeGuard::new(router.clone(), peer.url.clone());
+
+    router.inner.prober.remove_upstream(&peer.url).await;
+    guard.settle(false);
+
+    assert!(!router.inner.upstream_cooldown.contains_key(&peer.url));
+  }
+
+  #[tokio::test]
+  async fn cached_route_skips_cooled_down_upstream_without_fetching() {
+    let dead = spawn_mock(MockMode::Hang).await;
+    let router = make_router_with_upstreams(Duration::from_mins(1), &[
+      dead.config(TIMEOUT)
+    ])
+    .await;
+    let now = Timestamp::now();
+    router
+      .inner
+      .db
+      .set_route(&RouteEntry {
+        store_path:       "hash0".to_string(),
+        upstream_url:     dead.url.clone(),
+        latency_ms:       1.0,
+        latency_ema:      1.0,
+        last_verified:    now,
+        query_count:      1,
+        failure_count:    0,
+        ttl:              now + SignedDuration::from_hours(1),
+        nar_hash:         "sha256:abc".to_string(),
+        nar_size:         1,
+        nar_url:          "nar/test.nar.xz".to_string(),
+        upstream_nar_url: "nar/test.nar.xz".to_string(),
+        narinfo_bytes:    None,
+      })
+      .await
+      .unwrap();
+    router.mark_cooldown(&dead.url);
+
+    let (result, elapsed) =
+      timed_resolve(&router, "hash0", slice::from_ref(&dead.url)).await;
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(elapsed < FAST, "cooled-down cached route took {elapsed:?}");
+    assert_eq!(dead.requests(), 0);
   }
 
   #[tokio::test]
