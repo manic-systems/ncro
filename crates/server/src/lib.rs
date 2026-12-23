@@ -819,6 +819,11 @@ fn hedge_allowed(state: &AppState, url: &str) -> bool {
     .is_none_or(|upstream| upstream.allow_hedging)
 }
 
+struct NarCandidates {
+  candidates: Vec<NarCandidate>,
+  unanswered: Vec<String>,
+}
+
 async fn hedge_candidates(
   state: &AppState,
   store_hash: Option<&str>,
@@ -826,13 +831,18 @@ async fn hedge_candidates(
   skip: &str,
   include_hedging_opt_outs: bool,
   expected_narinfo: Option<&NarInfo>,
-) -> Vec<NarCandidate> {
+) -> NarCandidates {
   let mut by_priority = BTreeMap::<i32, Vec<UpstreamHealth>>::new();
+  let mut unanswered = Vec::new();
   for health in state.prober.sorted_by_latency().await {
-    if health.status == Status::Down || health.url == skip {
+    if health.url == skip {
       continue;
     }
     if !include_hedging_opt_outs && !hedge_allowed(state, &health.url) {
+      continue;
+    }
+    if health.status == Status::Down {
+      unanswered.push(health.url);
       continue;
     }
     by_priority.entry(health.priority).or_default().push(health);
@@ -842,7 +852,7 @@ async fn hedge_candidates(
   for group in by_priority.into_values() {
     for health in group {
       let candidate_path = if let Some(store_hash) = store_hash {
-        let Ok(candidate_path) = state
+        match state
           .router
           .upstream_nar_path(
             &health.url,
@@ -851,10 +861,14 @@ async fn hedge_candidates(
             expected_compression,
           )
           .await
-        else {
-          continue;
-        };
-        candidate_path
+        {
+          Ok(candidate_path) => candidate_path,
+          Err(RouterError::Backend(_)) => {
+            unanswered.push(health.url);
+            continue;
+          },
+          Err(_) => continue,
+        }
       } else {
         path.to_string()
       };
@@ -866,7 +880,10 @@ async fn hedge_candidates(
     }
   }
   candidates.reverse();
-  candidates
+  NarCandidates {
+    candidates,
+    unanswered,
+  }
 }
 
 async fn nar(
@@ -886,6 +903,7 @@ async fn nar(
     .to_string();
 
   let mut miss = NarMiss::Absent;
+  let mut unanswered = Vec::new();
   let mut normal_attempted = false;
   'routed: {
     let Ok(Some(entry)) = state.db.get_route_by_nar_url(&nar_url).await else {
@@ -902,7 +920,7 @@ async fn nar(
     let candidates = if let Some(Ok(expected_narinfo)) =
       entry.narinfo_bytes.as_deref().map(NarInfo::parse)
     {
-      hedge_candidates(
+      let found = hedge_candidates(
         &state,
         store_hash_from_canonical_nar_url(&nar_url),
         &path_and_query,
@@ -910,7 +928,9 @@ async fn nar(
         false,
         Some(&expected_narinfo),
       )
-      .await
+      .await;
+      unanswered.extend(found.unanswered);
+      found.candidates
     } else {
       Vec::new()
     };
@@ -934,7 +954,7 @@ async fn nar(
   }
 
   if !normal_attempted {
-    let mut candidates = hedge_candidates(
+    let found = hedge_candidates(
       &state,
       store_hash_from_canonical_nar_url(&nar_url),
       &path_and_query,
@@ -943,6 +963,8 @@ async fn nar(
       None,
     )
     .await;
+    unanswered.extend(found.unanswered);
+    let mut candidates = found.candidates;
     if let Some(mut initial) = candidates.pop() {
       initial.route = RouteKind::Direct;
       candidates.retain(|candidate| hedge_allowed(&state, &candidate.upstream));
@@ -980,6 +1002,9 @@ async fn nar(
       NarAttempt::Missing => {},
       NarAttempt::Failed => miss = NarMiss::Unknown,
     }
+  }
+  if !state.router.all_skip_when_unavailable(&unanswered).await {
+    miss = NarMiss::Unknown;
   }
   miss.into_response()
 }
@@ -1563,6 +1588,20 @@ mod status_tests {
     let ncro = Ncro::start(vec![upstream(&source)], None).await;
 
     assert_eq!(ncro.nar_status().await, 404);
+  }
+
+  #[tokio::test]
+  async fn unrouted_nar_is_unavailable_when_upstream_is_down_or_failing() {
+    let failing_source = spawn_upstream(failing).await;
+    let ncro = Ncro::start(vec![upstream(&failing_source)], None).await;
+    assert_eq!(ncro.get(&format!("/nar/{HASH}.nar.xz")).await.0, 502);
+
+    let down = spawn_upstream(has_narinfo).await;
+    let ncro = Ncro::start(vec![upstream(&down)], None).await;
+    for _ in 0..10 {
+      ncro.prober.record_failure(&down).await;
+    }
+    assert_eq!(ncro.get(&format!("/nar/{HASH}.nar.xz")).await.0, 502);
   }
 
   #[tokio::test]
