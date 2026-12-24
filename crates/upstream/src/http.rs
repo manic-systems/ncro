@@ -1,9 +1,13 @@
 use std::{
+  env,
+  fs,
+  path::Path,
   sync::{Arc, Mutex, PoisonError},
   time::{Duration, Instant},
 };
 
-use reqwest::{ClientBuilder, Method, header::HeaderMap};
+use reqwest::{Certificate, ClientBuilder, Method, header::HeaderMap};
+use tracing::warn;
 
 use crate::{BackendError, object_or_miss};
 
@@ -17,7 +21,38 @@ const USER_AGENT: &str = concat!(
 );
 
 pub fn client_builder() -> ClientBuilder {
-  reqwest::Client::builder().user_agent(USER_AGENT)
+  let builder = reqwest::Client::builder().user_agent(USER_AGENT);
+  let Some(path) = env::var_os("SSL_CERT_FILE").filter(|v| !v.is_empty())
+  else {
+    return builder;
+  };
+  with_extra_ca_file(builder, Path::new(&path))
+}
+
+fn with_extra_ca_file(builder: ClientBuilder, path: &Path) -> ClientBuilder {
+  match fs::read(path) {
+    Ok(pem) => {
+      match Certificate::from_pem_bundle(&pem) {
+        Ok(certs) => builder.tls_certs_merge(certs),
+        Err(err) => {
+          warn!(
+            path = %path.display(),
+            %err,
+            "ignoring invalid SSL_CERT_FILE"
+          );
+          builder
+        },
+      }
+    },
+    Err(err) => {
+      warn!(
+        path = %path.display(),
+        %err,
+        "ignoring unreadable SSL_CERT_FILE"
+      );
+      builder
+    },
+  }
 }
 
 /// A reqwest client rebuilt every [`MAX_CLIENT_AGE`].

@@ -16,6 +16,8 @@ use aws_smithy_runtime_api::{
 use aws_smithy_types::body::SdkBody;
 use reqwest::Method;
 
+use crate::http::client_builder;
+
 /// Serves the AWS credential providers (STS, SSO, IMDS, ECS) over reqwest.
 #[derive(Debug)]
 pub struct ReqwestHttpClient;
@@ -26,7 +28,7 @@ impl HttpClient for ReqwestHttpClient {
     settings: &HttpConnectorSettings,
     _components: &RuntimeComponents,
   ) -> SharedHttpConnector {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = client_builder();
     if let Some(timeout) = settings.connect_timeout() {
       builder = builder.connect_timeout(timeout);
     }

@@ -1656,6 +1656,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@
   logFile = "${stateDir}/ncro.log";
   settings = common.effectiveSettingsFor cfg.port cfg.meshPort cfg.settings;
   configFile = common.generateConfig cfg.package "ncro.toml" settings;
+  sslCertFile = config.nix.settings.ssl-cert-file or null;
 in {
   options.services.ncro =
     common.options
@@ -54,7 +55,9 @@ in {
 
     launchd.daemons.ncro = {
       command = "${getExe' cfg.package "ncro"} --config ${configFile}";
-      environment = optionalAttrs (cfg.netrcFile != null) {NETRC = toString cfg.netrcFile;};
+      environment =
+        optionalAttrs (cfg.netrcFile != null) {NETRC = toString cfg.netrcFile;}
+        // optionalAttrs (sslCertFile != null) {SSL_CERT_FILE = toString sslCertFile;};
       serviceConfig = {
         UserName = "_ncro";
         GroupName = "_ncro";
