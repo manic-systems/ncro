@@ -33,7 +33,7 @@ fn with_extra_ca_file(builder: ClientBuilder, path: &Path) -> ClientBuilder {
   match fs::read(path) {
     Ok(pem) => {
       match Certificate::from_pem_bundle(&pem) {
-        Ok(certs) => builder.tls_certs_merge(certs),
+        Ok(certs) => builder.tls_certs_only(certs),
         Err(err) => {
           warn!(
             path = %path.display(),
