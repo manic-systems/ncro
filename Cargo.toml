@@ -10,7 +10,7 @@ license      = "EUPL-1.2"
 readme       = "./README.md"
 repository   = "https://github.com/manic-systems/ncro"
 rust-version = "1.95.0"
-version      = "2.4.0"
+version      = "2.5.0"
 
 [workspace.dependencies]
 # Workspace components
