@@ -174,7 +174,9 @@ impl<V: Clone> TtlCache<V> {
     if inserted.elapsed() < self.ttl {
       return Some(value.clone());
     }
+
     entries.pop(key);
+
     None
   }
 
@@ -424,7 +426,7 @@ impl Router {
       upstream_cooldown: DashMap::new(),
       upstream_cooldown_window: tuning.upstream_cooldown,
     });
-    // Weak, since the prober is owned by the router it would call back into.
+
     let router = Arc::downgrade(&inner);
     inner.prober.set_removal_hook(move |url| {
       if let Some(router) = router.upgrade() {
@@ -434,6 +436,7 @@ impl Router {
           .retain(|(upstream, _), _| upstream != url);
       }
     });
+
     Self { inner }
   }
 
@@ -465,6 +468,7 @@ impl Router {
       .write()
       .await
       .insert(upstream.url().to_string(), settings);
+
     Ok(())
   }
 
@@ -537,8 +541,8 @@ impl Router {
   ///
   /// # Errors
   ///
-  /// Returns [`RouterError::NotFound`] if the fallback cache does not have the
-  /// narinfo, or propagates fetch/parse/signature errors from the fallback.
+  /// Returns [`RouterError::NotFound`] on a fallback miss. Propagates fetch,
+  /// parse and signature errors from the fallback.
   pub async fn resolve_fallback(
     &self,
     store_hash: &str,
@@ -550,6 +554,7 @@ impl Router {
     let narinfo_bytes = self
       .response_narinfo_bytes(upstream, store_hash, body.as_deref())
       .await;
+
     Ok(ResolveResult {
       url: upstream.to_string(),
       latency_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -572,6 +577,7 @@ impl Router {
       self.inner.built_at.insert(store_hash.clone(), now);
       self.inner.miss_lru.invalidate(store_hash);
     }
+
     self.inner.db.clear_negatives(store_hashes).await
   }
 
@@ -595,6 +601,7 @@ impl Router {
     if hop == Hop::PeerOfPeer {
       return Err(RouterError::NotFound);
     }
+
     ncro_metrics::get().narinfo_cache_misses.inc();
 
     let lock = (hop == Hop::Client).then(|| {
@@ -676,10 +683,12 @@ impl Router {
     if let Some(result) = self.valid_cached_route(store_hash, hop).await {
       return Ok(Some(result));
     }
+
     let negative = self.inner.db.is_negative(store_hash).await;
     if route_cache_ok(negative, "read negative cache") == Some(true) {
       return Err(RouterError::NotFound);
     }
+
     Ok(None)
   }
 
@@ -719,16 +728,19 @@ impl Router {
       }
       return Some(result);
     }
+
     let route = self.inner.db.get_route(store_hash).await;
     let mut entry = route_cache_ok(route, "read route")??;
     if !entry.is_valid() {
       return None;
     }
+
     let health = self.inner.prober.get_health(&entry.upstream_url).await;
     let admitted = self.admits(&entry.upstream_url);
     if health.as_ref().is_some_and(|h| h.status == Status::Down) || !admitted {
       return None;
     }
+
     match self
       .cached_route_filter_check(
         &entry.upstream_url,
@@ -771,6 +783,7 @@ impl Router {
     };
     let arc = Arc::new(result.clone());
     self.inner.lru.insert(store_hash.to_string(), arc);
+
     Some(result)
   }
 
@@ -783,9 +796,9 @@ impl Router {
     if candidates.is_empty() {
       return Err(RouterError::NoCandidates(store_hash.to_string()));
     }
-    // Group candidates by priority. Lower number means higher priority, tried
-    // first. Upstreams whose health entry is missing get i32::MAX so that they
-    // fall into the lowest-priority group rather than being silently dropped.
+
+    // Lower priority numbers race first. Upstreams without health data race
+    // last.
     let mut groups: BTreeMap<i32, Vec<String>> = BTreeMap::new();
     let mut unanswered = Vec::new();
     for url in candidates {
@@ -804,6 +817,7 @@ impl Router {
     if groups.is_empty() {
       return self.decide_miss(unanswered, 0).await;
     }
+
     let _race_permit = if hop == Hop::Client {
       let wait_start = Instant::now();
       let permit = Arc::clone(&self.inner.race_semaphore)
@@ -832,35 +846,66 @@ impl Router {
         // If the winner cannot be used, only upstreams that had not answered
         // yet may still have the path.
         group_candidates = outcome.pending;
-        let winner_url = winner.url.clone();
-        match self.commit_winner(winner, store_hash, hop).await {
-          Ok(CommitOutcome::Accepted(result)) => {
-            ncro_metrics::get()
-              .narinfo_upstream_attempts_per_resolve
-              .with_label_values(&["success"])
-              .observe(f64::from(attempts_total));
-            return Ok(RaceOutcome::Won(result));
-          },
-          Ok(CommitOutcome::Rejected) => {},
-          Err(err) if commit_error_is_retryable(&err) => {
-            if let RouterError::Backend(backend) = &err {
-              if backend.upstream_unavailable() {
-                self.mark_cooldown(&winner_url);
-              }
-              unanswered.push(winner_url.clone());
-            }
-            tracing::warn!(
-              upstream = &winner_url,
-              store = store_hash,
-              error = %Report::new(err),
-              "narinfo winner could not be committed; trying next candidate"
-            );
-          },
-          Err(err) => return Err(err),
-        }
+        let Some(result) = self
+          .try_winner(winner, store_hash, hop, &mut unanswered)
+          .await?
+        else {
+          continue;
+        };
+
+        ncro_metrics::get()
+          .narinfo_upstream_attempts_per_resolve
+          .with_label_values(&["success"])
+          .observe(f64::from(attempts_total));
+        return Ok(RaceOutcome::Won(result));
       }
     }
+
     self.decide_miss(unanswered, attempts_total).await
+  }
+
+  async fn try_winner(
+    &self,
+    winner: RaceResult,
+    store_hash: &str,
+    hop: Hop,
+    unanswered: &mut Vec<String>,
+  ) -> Result<Option<ResolveResult>, RouterError> {
+    let url = winner.url.clone();
+    match self.commit_winner(winner, store_hash, hop).await {
+      Ok(CommitOutcome::Accepted(result)) => Ok(Some(result)),
+      Ok(CommitOutcome::Rejected) => Ok(None),
+      Err(err) if commit_error_is_retryable(&err) => {
+        if let RouterError::Backend(backend) = &err {
+          self.record_unanswered(
+            url.clone(),
+            backend.upstream_unavailable(),
+            unanswered,
+          );
+        }
+        tracing::warn!(
+          upstream = &url,
+          store = store_hash,
+          error = %Report::new(err),
+          "narinfo winner could not be committed; trying next candidate"
+        );
+
+        Ok(None)
+      },
+      Err(err) => Err(err),
+    }
+  }
+
+  fn record_unanswered(
+    &self,
+    url: String,
+    unavailable: bool,
+    unanswered: &mut Vec<String>,
+  ) {
+    if unavailable {
+      self.mark_cooldown(&url);
+    }
+    unanswered.push(url);
   }
 
   async fn decide_miss(
@@ -889,6 +934,7 @@ impl Router {
       .narinfo_upstream_attempts_per_resolve
       .with_label_values(&[label])
       .observe(f64::from(attempts));
+
     outcome
   }
 
@@ -953,49 +999,51 @@ impl Router {
       if handles.is_empty() {
         break None;
       }
-      tokio::select! {
-          () = &mut deadline => {
-              // Cool down upstreams still in flight at the deadline, unless
-              // they spent time queued behind our own per-upstream semaphore.
-              for (upstream, waited) in &pending {
-                  if !waited.load(AtomicOrdering::Relaxed) {
-                      self.mark_cooldown(upstream);
-                  }
-              }
-              break None
-          },
-          joined = handles.join_next() => {
-              let Some(joined) = joined else { break None };
-              attempts += 1;
-              ncro_metrics::get().narinfo_upstream_attempts.inc();
-              if let Ok(attempt) = &joined {
-                  pending.remove(attempt.upstream());
-              }
-              match joined {
-                  Ok(RaceAttempt::Winner(res)) => break Some(res),
-                  Ok(RaceAttempt::Unanswered { upstream, upstream_unavailable }) => {
-                      if upstream_unavailable {
-                          self.mark_cooldown(&upstream);
-                      }
-                      unanswered.push(upstream);
-                  },
-                  Ok(RaceAttempt::NotFound { .. }) | Err(_) => {},
-              }
-          }
+      let joined = tokio::select! {
+        () = &mut deadline => break None,
+        joined = handles.join_next() => joined,
+      };
+      let Some(joined) = joined else { break None };
+
+      attempts += 1;
+      ncro_metrics::get().narinfo_upstream_attempts.inc();
+      let Ok(attempt) = joined else { continue };
+
+      pending.remove(attempt.upstream());
+      match attempt {
+        RaceAttempt::Winner(res) => break Some(res),
+        RaceAttempt::Unanswered {
+          upstream,
+          upstream_unavailable,
+        } => {
+          self.record_unanswered(
+            upstream,
+            upstream_unavailable,
+            &mut unanswered,
+          );
+        },
+        RaceAttempt::NotFound { .. } => {},
       }
     };
 
-    let pending: Vec<String> =
-      pending.into_keys().map(str::to_string).collect();
     if winner.is_some() {
       return GroupOutcome {
         winner,
         attempts,
         unanswered,
-        pending,
+        pending: pending.into_keys().map(str::to_string).collect(),
       };
     }
-    unanswered.extend(pending);
+
+    // Live tasks here missed the deadline. Exclude local semaphore waits
+    // from cooldown decisions.
+    for (upstream, waited) in pending {
+      if !handles.is_empty() && !waited.load(AtomicOrdering::Relaxed) {
+        self.mark_cooldown(upstream);
+      }
+      unanswered.push(upstream.to_string());
+    }
+
     GroupOutcome {
       winner,
       attempts,
@@ -1018,6 +1066,7 @@ impl Router {
     else {
       return true;
     };
+
     if let Cooldown::Until(until) = *entry.get()
       && until <= Instant::now()
     {
@@ -1025,6 +1074,7 @@ impl Router {
       drop(entry);
       self.spawn_probe(url.to_string());
     }
+
     false
   }
 
@@ -1094,8 +1144,7 @@ impl Router {
   /// Fetch the full narinfo, then record metrics, update the prober and DB
   /// for a race winner.
   ///
-  /// Metrics and side-effects are only committed once the fetch succeeds, so
-  /// a failure does not inflate the win/latency counters.
+  /// Only successful fetches count toward wins and latency.
   async fn commit_winner(
     &self,
     winner: RaceResult,
@@ -1184,6 +1233,7 @@ impl Router {
       .inner
       .lru
       .insert(store_hash.to_string(), Arc::new(result.clone()));
+
     Ok(CommitOutcome::Accepted(result))
   }
 
@@ -1224,6 +1274,7 @@ impl Router {
     {
       return CachedFilterCheck::Fetched(body);
     }
+
     CachedFilterCheck::Rejected
   }
 
@@ -1255,6 +1306,7 @@ impl Router {
     if parsed.url.is_empty() {
       return Err(RouterError::NotFound);
     }
+
     let compression_ok = match compression {
       NarCompression::Any => true,
       NarCompression::Exact(expected) => parsed.compression == expected,
@@ -1269,6 +1321,7 @@ impl Router {
       );
       return Err(RouterError::NotFound);
     }
+
     if let Some(expected) = expected_narinfo {
       let same_nar = parsed.store_path == expected.store_path
         && parsed.nar_hash == expected.nar_hash
@@ -1290,6 +1343,7 @@ impl Router {
         return Err(RouterError::NotFound);
       }
     }
+
     Ok(UpstreamNar {
       path:        format!("/{}", relative_nar_url(&parsed.url)),
       compression: parsed.compression,
@@ -1331,6 +1385,7 @@ impl Router {
       );
       return Err(RouterError::SignatureVerificationFailed);
     }
+
     Ok((Some(body), parsed))
   }
 
@@ -1345,6 +1400,7 @@ impl Router {
     if mode == NarUrlMode::Keep {
       return Some(body.to_vec());
     }
+
     Some(rewrite_narinfo_url(body, upstream, store_hash, mode))
   }
 
@@ -1369,6 +1425,7 @@ fn narinfo_passes_filters(rules: &[FilterRule], narinfo: &NarInfo) -> bool {
       FilterAction::Allow => allow_matched = true,
     }
   }
+
   !has_allow || allow_matched
 }
 
@@ -1384,6 +1441,7 @@ fn normalized_public_keys(
   keys.extend(public_keys);
   keys.sort();
   keys.dedup();
+
   keys
 }
 
@@ -1405,6 +1463,7 @@ fn rewrite_narinfo_url(
   let Ok(text) = str::from_utf8(body) else {
     return body.to_vec();
   };
+
   let mut out = String::with_capacity(text.len() + upstream.len());
   for line in text.split_inclusive('\n') {
     let (line, newline) = line.strip_suffix('\n').map_or((line, ""), |line| {
@@ -1420,6 +1479,7 @@ fn rewrite_narinfo_url(
     }
     out.push_str(newline);
   }
+
   out.into_bytes()
 }
 
@@ -1455,6 +1515,7 @@ fn nar_extension(url: &str) -> &str {
   let path = relative_nar_url(url);
   let path = path.split_once('?').map_or(path, |(path, _)| path);
   let file = path.rsplit('/').next().unwrap_or(path);
+
   file.rfind(".nar").map_or("", |idx| &file[idx..])
 }
 
@@ -1541,6 +1602,7 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
   if pattern == "*" {
     return true;
   }
+
   let mut remainder = value;
   let parts = pattern.split('*');
   let anchored_start = !pattern.starts_with('*');
@@ -1676,6 +1738,7 @@ mod tests {
     for upstream in upstreams {
       router.register_upstream(upstream).await.unwrap();
     }
+
     router
   }
 
@@ -1721,6 +1784,7 @@ mod tests {
         });
       }
     });
+
     format!("http://{addr}")
   }
 
@@ -1746,17 +1810,45 @@ mod tests {
         });
       }
     });
+
     format!("http://{addr}")
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
   enum MockMode {
-    /// Accepts connections and never answers, like an unroutable host.
+    /// Holds connections open until the client times out.
     Hang,
     Missing,
     Present,
     /// Answers every request with this status.
     Status(u16),
+  }
+
+  impl MockMode {
+    async fn response(self, request: &str) -> String {
+      let status = match self {
+        Self::Hang => return pending().await,
+        Self::Missing => "404 Not Found".to_string(),
+        Self::Status(status) => format!("{status} Error"),
+        Self::Present => "200 OK".to_string(),
+      };
+      let body = if self == Self::Present
+        && request.starts_with("GET ")
+        && request.contains(".narinfo")
+      {
+        "StorePath: /nix/store/abc123-present\nURL: \
+         nar/test.nar.xz\nCompression: xz\nNarHash: sha256:abc\nNarSize: \
+         1\nReferences: \n"
+      } else {
+        ""
+      };
+
+      format!(
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: \
+         {}\r\n\r\n{body}",
+        body.len()
+      )
+    }
   }
 
   struct MockUpstream {
@@ -1816,45 +1908,12 @@ mod tests {
           let delay = *delay.lock().unwrap();
           sleep(delay).await;
           let mode = *mode.lock().unwrap();
-          let response = match mode {
-            MockMode::Hang => {
-              pending::<()>().await;
-              return;
-            },
-            MockMode::Missing => {
-              "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: \
-               0\r\n\r\n"
-                .to_string()
-            },
-            MockMode::Status(status) => {
-              format!(
-                "HTTP/1.1 {status} Error\r\nConnection: \
-                 close\r\nContent-Length: 0\r\n\r\n"
-              )
-            },
-            MockMode::Present
-              if request.starts_with("GET ")
-                && request.contains(".narinfo") =>
-            {
-              let body = "StorePath: /nix/store/abc123-present\nURL: \
-                          nar/test.nar.xz\nCompression: xz\nNarHash: \
-                          sha256:abc\nNarSize: 1\nReferences: \n";
-              format!(
-                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: \
-                 {}\r\n\r\n{body}",
-                body.len()
-              )
-            },
-            MockMode::Present => {
-              "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: \
-               0\r\n\r\n"
-                .to_string()
-            },
-          };
+          let response = mode.response(&request).await;
           let _ = stream.write_all(response.as_bytes()).await;
         });
       }
     });
+
     MockUpstream {
       url,
       mode,
@@ -1876,6 +1935,7 @@ mod tests {
     let sig = signing.sk.sign(narinfo.fingerprint(), None);
     narinfo.sig = vec![format!("{key_name}:{}", BASE64.encode(sig.as_ref()))];
     let public_key = format!("{key_name}:{}", BASE64.encode(&*signing.pk));
+
     (narinfo, public_key)
   }
 
@@ -2407,11 +2467,17 @@ mod tests {
     ));
   }
 
-  #[tokio::test]
-  async fn removed_upstream_leaves_no_router_state_behind() {
+  async fn router_with_peer() -> (Router, MockUpstream) {
     let router = make_router(Duration::from_mins(1)).await;
     let peer = spawn_mock(MockMode::Missing).await;
     router.inner.prober.add_upstream(peer.url.clone(), 0).await;
+
+    (router, peer)
+  }
+
+  #[tokio::test]
+  async fn removed_upstream_leaves_no_router_state_behind() {
+    let (router, peer) = router_with_peer().await;
     router.mark_cooldown(&peer.url);
     let _gate = router.upstream_gate(&peer.url, Hop::Client);
 
@@ -2428,9 +2494,7 @@ mod tests {
 
   #[tokio::test]
   async fn removed_upstream_is_not_readded_when_probe_finishes() {
-    let router = make_router(Duration::from_mins(1)).await;
-    let peer = spawn_mock(MockMode::Missing).await;
-    router.inner.prober.add_upstream(peer.url.clone(), 0).await;
+    let (router, peer) = router_with_peer().await;
     router
       .inner
       .upstream_cooldown
@@ -2596,7 +2660,10 @@ mod tests {
 
     sleep(Duration::from_millis(400)).await;
     let (probing, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
-    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable(_))));
+    assert!(matches!(
+      probing,
+      Err(RouterError::UpstreamUnavailable(urls)) if urls == candidates
+    ));
     assert!(elapsed < FAST, "half-open request took {elapsed:?}");
     eventually(|| dead.requests() == 2).await;
 
@@ -2955,8 +3022,10 @@ mod tests {
   async fn retry_after_rejected_winner_asks_only_unanswered_upstreams() {
     let rejected = spawn_mock(MockMode::Present).await;
     rejected.set_delay(Duration::from_millis(100));
-    let missing = spawn_mock(MockMode::Missing).await;
-    let erroring = spawn_mock(MockMode::Status(500)).await;
+    let (missing, erroring) = tokio::join!(
+      spawn_mock(MockMode::Missing),
+      spawn_mock(MockMode::Status(500))
+    );
     let router = make_router_with_upstreams(Duration::from_mins(1), &[
       UpstreamConfig {
         filters: vec![FilterRule {
@@ -2984,9 +3053,11 @@ mod tests {
 
   #[tokio::test]
   async fn unanswered_higher_priority_upstream_spans_priority_groups() {
-    let dead = spawn_mock(MockMode::Hang).await;
-    let missing = spawn_mock(MockMode::Missing).await;
-    let present = spawn_mock(MockMode::Present).await;
+    let (dead, missing, present) = tokio::join!(
+      spawn_mock(MockMode::Hang),
+      spawn_mock(MockMode::Missing),
+      spawn_mock(MockMode::Present)
+    );
     let router = make_router_with_upstreams(Duration::from_mins(1), &[
       UpstreamConfig {
         priority: 1,
