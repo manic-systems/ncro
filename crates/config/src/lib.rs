@@ -372,10 +372,10 @@ mod tests {
   fn parses_upstream_on_unavailable() -> Result<(), TomlError> {
     let cfg: Config = toml::from_str(
       "[[upstreams]]\nurl = \"https://cache.example\"\n\n[[upstreams]]\nurl \
-       = \"http://laptop:5000\"\non_unavailable = \"skip\"\n",
+       = \"http://laptop:5000\"\non_unavailable = \"fail\"\n",
     )?;
-    assert_eq!(cfg.upstreams[0].on_unavailable, OnUnavailable::Fail);
-    assert_eq!(cfg.upstreams[1].on_unavailable, OnUnavailable::Skip);
+    assert_eq!(cfg.upstreams[0].on_unavailable, OnUnavailable::Skip);
+    assert_eq!(cfg.upstreams[1].on_unavailable, OnUnavailable::Fail);
     assert!(
       toml::from_str::<Config>(
         "[[upstreams]]\nurl = \"https://cache.example\"\non_unavailable = \
@@ -387,13 +387,11 @@ mod tests {
   }
 
   #[test]
-  fn rejects_on_unavailable_on_fallback_cache() -> Result<(), TomlError> {
-    let cfg: Config = toml::from_str(
-      "[[upstreams]]\nurl = \"https://cache.example\"\n\n[fallback_cache]\nurl \
-       = \"https://fallback.example\"\non_unavailable = \"skip\"\n",
-    )?;
-    assert!(cfg.validate().is_err());
-    Ok(())
+  fn rejects_on_unavailable_on_fallback_cache() {
+    for policy in ["skip", "fail"] {
+      let input = format!("[fallback_cache]\non_unavailable = \"{policy}\"");
+      assert!(toml::from_str::<Config>(&input).is_err());
+    }
   }
 
   #[test]
@@ -893,9 +891,9 @@ pub enum NarUrlMode {
 pub enum OnUnavailable {
   /// Treat the lookup as unavailable, trying the fallback cache and otherwise
   /// answering 502.
-  #[default]
   Fail,
   /// Decide without this upstream, without negative-caching the miss.
+  #[default]
   Skip,
 }
 
@@ -1016,6 +1014,11 @@ impl<'de> Deserialize<'de> for FallbackCacheConfig {
     D: Deserializer<'de>,
   {
     let mut table = toml::Table::deserialize(deserializer)?;
+    if table.contains_key("on_unavailable") {
+      return Err(de::Error::custom(
+        "fallback_cache.on_unavailable has no effect; set it on upstreams",
+      ));
+    }
     let enabled = match table.remove("enabled") {
       Some(value) => bool::deserialize(value).map_err(de::Error::custom)?,
       None => false,
@@ -1463,12 +1466,6 @@ impl Config {
     }
     if self.fallback_cache.enabled {
       validate_upstream(&self.fallback_cache.upstream, "fallback_cache")?;
-    }
-    if self.fallback_cache.upstream.on_unavailable != OnUnavailable::default() {
-      return Err(ConfigError::Validation(
-        "fallback_cache.on_unavailable has no effect; set it on upstreams"
-          .to_string(),
-      ));
     }
     if self.server.cache_priority < 1 {
       return Err(ConfigError::Validation(format!(

@@ -2364,6 +2364,13 @@ mod status_tests {
     }
   }
 
+  fn required(url: &str) -> UpstreamConfig {
+    UpstreamConfig {
+      on_unavailable: OnUnavailable::Fail,
+      ..upstream(url)
+    }
+  }
+
   struct Ncro {
     addr:   SocketAddr,
     prober: Prober,
@@ -2444,11 +2451,21 @@ mod status_tests {
   }
 
   #[tokio::test]
-  async fn narinfo_miss_is_unavailable_while_a_down_upstream_might_have_it() {
+  async fn narinfo_miss_skips_a_failing_upstream_by_default() {
+    let missing = spawn_upstream(missing).await;
+    let optional = spawn_upstream(failing).await;
+    let ncro =
+      Ncro::start(vec![upstream(&missing), upstream(&optional)], None).await;
+
+    assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 404);
+  }
+
+  #[tokio::test]
+  async fn narinfo_miss_is_unavailable_while_a_required_upstream_is_down() {
     let missing = spawn_upstream(missing).await;
     let down = spawn_upstream(has_narinfo).await;
     let ncro =
-      Ncro::start(vec![upstream(&missing), upstream(&down)], None).await;
+      Ncro::start(vec![upstream(&missing), required(&down)], None).await;
     for _ in 0..10 {
       ncro.prober.record_failure(&down).await;
     }
@@ -2461,7 +2478,7 @@ mod status_tests {
     let dead = spawn_upstream(hang).await;
     let fallback = spawn_upstream(missing).await;
     let ncro =
-      Ncro::start(vec![upstream(&dead)], Some(upstream(&fallback))).await;
+      Ncro::start(vec![required(&dead)], Some(upstream(&fallback))).await;
 
     assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 502);
   }
@@ -2471,7 +2488,7 @@ mod status_tests {
     let dead = spawn_upstream(hang).await;
     let fallback = spawn_upstream(has_narinfo).await;
     let ncro =
-      Ncro::start(vec![upstream(&dead)], Some(upstream(&fallback))).await;
+      Ncro::start(vec![required(&dead)], Some(upstream(&fallback))).await;
 
     assert_eq!(ncro.get(&format!("/{HASH}.narinfo")).await.0, 200);
   }
@@ -2495,11 +2512,11 @@ mod status_tests {
   #[tokio::test]
   async fn unrouted_nar_is_unavailable_when_upstream_is_down_or_failing() {
     let failing_source = spawn_upstream(failing).await;
-    let ncro = Ncro::start(vec![upstream(&failing_source)], None).await;
+    let ncro = Ncro::start(vec![required(&failing_source)], None).await;
     assert_eq!(ncro.get(&format!("/nar/{HASH}.nar.xz")).await.0, 502);
 
     let down = spawn_upstream(has_narinfo).await;
-    let ncro = Ncro::start(vec![upstream(&down)], None).await;
+    let ncro = Ncro::start(vec![required(&down)], None).await;
     for _ in 0..10 {
       ncro.prober.record_failure(&down).await;
     }
@@ -2527,7 +2544,7 @@ mod status_tests {
     let missing = spawn_upstream(missing).await;
     let failing = spawn_upstream(failing).await;
     let ncro =
-      Ncro::start(vec![upstream(&missing), upstream(&failing)], None).await;
+      Ncro::start(vec![upstream(&missing), required(&failing)], None).await;
 
     assert_eq!(ncro.get(REALISATION).await.0, 502);
   }
@@ -2541,17 +2558,11 @@ mod status_tests {
   }
 
   #[tokio::test]
-  async fn realisation_ignores_a_failing_skip_upstream() {
+  async fn realisation_skips_a_failing_upstream_by_default() {
     let missing = spawn_upstream(missing).await;
     let optional = spawn_upstream(failing).await;
-    let ncro = Ncro::start(
-      vec![upstream(&missing), UpstreamConfig {
-        on_unavailable: OnUnavailable::Skip,
-        ..upstream(&optional)
-      }],
-      None,
-    )
-    .await;
+    let ncro =
+      Ncro::start(vec![upstream(&missing), upstream(&optional)], None).await;
 
     assert_eq!(ncro.get(REALISATION).await.0, 404);
   }

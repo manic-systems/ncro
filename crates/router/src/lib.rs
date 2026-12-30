@@ -586,7 +586,7 @@ impl Router {
   /// # Errors
   ///
   /// Returns [`RouterError::NotFound`] if no upstream has the path, and
-  /// [`RouterError::UpstreamUnavailable`] if an upstream that might have it
+  /// [`RouterError::UpstreamUnavailable`] if a required upstream
   /// did not answer.
   pub async fn resolve(
     &self,
@@ -1782,6 +1782,7 @@ mod tests {
       UpstreamConfig {
         url: self.url.clone(),
         narinfo_timeout: Some(HumanDuration(narinfo_timeout)),
+        on_unavailable: OnUnavailable::Fail,
         ..Default::default()
       }
     }
@@ -2706,6 +2707,7 @@ mod tests {
     let router = make_router_with_upstreams(Duration::from_mins(1), &[
       UpstreamConfig {
         url: failing.clone(),
+        on_unavailable: OnUnavailable::Fail,
         ..Default::default()
       },
       missing.config(TIMEOUT),
@@ -2836,6 +2838,7 @@ mod tests {
     let router = make_router_with_upstreams(Duration::from_mins(1), &[
       UpstreamConfig {
         url: failing.clone(),
+        on_unavailable: OnUnavailable::Fail,
         ..Default::default()
       },
       missing.config(TIMEOUT),

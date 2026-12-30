@@ -98,7 +98,7 @@ nar_timeout = "60s"
 | `password`        | unset                 | HTTP Basic Auth password. Mutually exclusive with `password_file`.                                                                                |
 | `password_file`   | unset                 | File containing the HTTP Basic Auth password. One trailing newline is removed.                                                                    |
 | `narinfo_timeout` | `"5s"`                | Timeout for this upstream's narinfo HEAD race and GET fetches.                                                                                    |
-| `on_unavailable`  | `"fail"`              | What a narinfo miss means while this upstream is unreachable, described below.                                                                    |
+| `on_unavailable`  | `"skip"`              | What a narinfo miss means while this upstream is unreachable, described below.                                                                    |
 | `nar_timeout`     | `server.read_timeout` | Time allowed to receive successful NAR response headers and the first body chunk. Streaming continues after this deadline.                        |
 | `allow_hedging`   | `true`                | Permit this upstream to be launched as an additional NAR hedge. Set false for metered or residential sources; it may still be the initial source. |
 | `realisations`    | `true`                | Whether this upstream publishes CA realisations. Set false for caches without them, so build trace lookups skip it.                               |
@@ -118,11 +118,12 @@ an error status other than 404/403/410, is in
 [cooldown](#route-cache-and-request-concurrency), or is marked down by health
 probes has not answered. `on_unavailable` controls how that affects a miss:
 
-- `"fail"` (default): treat the lookup as unavailable, try `fallback_cache`, or
-  answer 502. Use this for required caches such as `cache.nixos.org`.
-- `"skip"`: decide the miss from the remaining upstreams. Use this for optional
-  or intermittently offline caches. [Discovered](#discovery) upstreams always
-  use `"skip"`.
+- `"skip"` (default): decide the miss from the remaining upstreams. If none
+  has the path, answer 404. [Discovered](#discovery) upstreams always use
+  `"skip"`.
+- `"fail"`: require an answer from this upstream before returning 404. If it
+  is unavailable and no other upstream has the path, try `fallback_cache`.
+  If the fallback cannot serve the path, answer 502.
 
 `on_unavailable` is rejected on `fallback_cache`. CA realisations follow the
 same rules.
@@ -255,8 +256,8 @@ Other error statuses fail only that request. When the cooldown expires, a
 single background `HEAD /nix-cache-info` tests the upstream. It rejoins races
 once that request gets any answer other than 429 or 503, and otherwise starts a
 new cooldown. Requests never wait on an upstream in cooldown. If every upstream
-is cooling down, the lookup goes straight to the fallback cache, or fails with
-502 when none is configured.
+is cooling down, ncro returns 404 by default. If any is configured with
+`on_unavailable = "fail"`, ncro tries the fallback cache or returns 502.
 
 ### NAR hedging
 
