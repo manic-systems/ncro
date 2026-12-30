@@ -166,32 +166,25 @@ fn parse_s3_url(raw: &str) -> Result<S3Config, ConfigError> {
   let mut addressing_style = S3AddressingStyle::Auto;
 
   for (key, value) in parsed.query_pairs() {
-    match key.as_ref() {
-      "endpoint" => endpoint = Some(value.into_owned()),
-      "scheme" => {
-        scheme = match value.as_ref() {
-          "http" => S3Scheme::Http,
-          "https" => S3Scheme::Https,
-          other => {
-            return Err(ConfigError::Validation(format!(
-              "s3 upstream {raw:?}: unsupported scheme {other:?}"
-            )));
-          },
-        };
+    match (key.as_ref(), value.as_ref()) {
+      ("endpoint", _) => endpoint = Some(value.into_owned()),
+      ("region", _) => region = value.into_owned(),
+      ("profile", _) => profile = Some(value.into_owned()),
+      ("scheme", "http") => scheme = S3Scheme::Http,
+      ("scheme", "https") => scheme = S3Scheme::Https,
+      ("addressing-style", "auto") => {
+        addressing_style = S3AddressingStyle::Auto;
       },
-      "region" => region = value.into_owned(),
-      "profile" => profile = Some(value.into_owned()),
-      "addressing-style" => {
-        addressing_style = match value.as_ref() {
-          "auto" => S3AddressingStyle::Auto,
-          "path" => S3AddressingStyle::Path,
-          "virtual" => S3AddressingStyle::Virtual,
-          other => {
-            return Err(ConfigError::Validation(format!(
-              "s3 upstream {raw:?}: unsupported addressing-style {other:?}"
-            )));
-          },
-        };
+      ("addressing-style", "path") => {
+        addressing_style = S3AddressingStyle::Path;
+      },
+      ("addressing-style", "virtual") => {
+        addressing_style = S3AddressingStyle::Virtual;
+      },
+      ("scheme" | "addressing-style", other) => {
+        return Err(ConfigError::Validation(format!(
+          "s3 upstream {raw:?}: unsupported {key} {other:?}"
+        )));
       },
       _ => {},
     }
@@ -221,6 +214,7 @@ fn load_netrc() -> Result<Option<Netrc>, ConfigError> {
   let Some(home) = env::var_os("HOME") else {
     return Ok(None);
   };
+
   let path = PathBuf::from(home).join(".netrc");
   if !path.exists() {
     return Ok(None);
@@ -318,7 +312,9 @@ fn resolve_password_file(
       "{label}: password and password_file are mutually exclusive"
     )));
   }
+
   upstream.password = Some(read_password_file(path)?);
+
   Ok(())
 }
 
@@ -340,6 +336,7 @@ mod tests {
     let dir = env::temp_dir()
       .join(format!("ncro-config-{name}-{}-{id}", process::id()));
     fs::create_dir_all(&dir)?;
+
     Ok(dir)
   }
 
@@ -353,6 +350,7 @@ mod tests {
     assert!(!cfg.fallback_cache.enabled);
     assert_eq!(cfg.fallback_cache.upstream.url, "https://cache.nixos.org");
     cfg.validate()?;
+
     Ok(())
   }
 
@@ -365,6 +363,7 @@ mod tests {
     assert_eq!(cfg.server.cache_priority, 40);
     assert_eq!(cfg.cache.ttl.0, Duration::from_hours(2));
     assert_eq!(cfg.cache.slow_statement_threshold.0, Duration::from_secs(5));
+
     Ok(())
   }
 
@@ -383,6 +382,7 @@ mod tests {
       )
       .is_err()
     );
+
     Ok(())
   }
 
@@ -405,6 +405,7 @@ mod tests {
     assert_eq!(cfg.upstreams[0].filters.len(), 2);
     assert_eq!(cfg.upstreams[0].filters[0].action, FilterAction::Allow);
     assert_eq!(cfg.upstreams[0].filters[0].field, FilterField::Name);
+
     Ok(())
   }
 
@@ -421,6 +422,7 @@ mod tests {
     if let Err(err) = result {
       assert!(err.to_string().contains("public_keys[0]"));
     }
+
     Ok(())
   }
 
@@ -444,6 +446,7 @@ mod tests {
     if let Err(err) = result {
       assert!(err.to_string().contains("logging.level"));
     }
+
     Ok(())
   }
 
@@ -457,6 +460,7 @@ mod tests {
     if let Err(err) = result {
       assert!(err.to_string().contains("logging.level must not be empty"));
     }
+
     Ok(())
   }
 
@@ -584,6 +588,7 @@ priority = 10
     let cfg: Config = toml::from_str(toml)?;
     let s3 = parse_s3_url(&cfg.upstreams[0].url)?;
     assert_eq!(s3.endpoint_url().as_deref(), Some("http://s3.example.com"));
+
     Ok(())
   }
 
@@ -606,14 +611,14 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
       cfg.fallback_cache.upstream.location,
       Location::S3(_)
     ));
+
     Ok(())
   }
 
   #[test]
   #[expect(clippy::expect_used)]
   fn empty_listen_passes_validation() {
-    // Socket activation supplies the fd at runtime; an empty listen address
-    // must not be rejected at config validation time.
+    // Socket activation supplies the listening socket at runtime.
     let toml = "[[upstreams]]\nurl = \"https://cache.nixos.org\"\npriority = \
                 1\n[server]\nlisten = \"\"\n";
     let cfg: Config = toml::from_str(toml).expect("parse");
@@ -636,6 +641,7 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
           .contains("cache.mass_query.max_concurrent_races must be >= 1")
       );
     }
+
     Ok(())
   }
 
@@ -652,13 +658,18 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
     }
   }
 
-  #[test]
-  fn netrc_fills_empty_credentials() {
-    let nrc = netrc("machine cache.example.com login alice password secret\n");
+  fn assert_netrc_selects_alice(content: &str) {
     let mut up = upstream("https://cache.example.com");
-    apply_netrc(iter::once(&mut up), &nrc);
+    apply_netrc(iter::once(&mut up), &netrc(content));
     assert_eq!(up.username, "alice");
     assert_eq!(up.password.as_deref(), Some("secret"));
+  }
+
+  #[test]
+  fn netrc_fills_empty_credentials() {
+    assert_netrc_selects_alice(
+      "machine cache.example.com login alice password secret\n",
+    );
   }
 
   #[test]
@@ -703,23 +714,15 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
 
   #[test]
   fn netrc_default_entry_matches_any_host() {
-    let nrc = netrc("default login alice password secret\n");
-    let mut up = upstream("https://cache.example.com");
-    apply_netrc(iter::once(&mut up), &nrc);
-    assert_eq!(up.username, "alice");
-    assert_eq!(up.password.as_deref(), Some("secret"));
+    assert_netrc_selects_alice("default login alice password secret\n");
   }
 
   #[test]
   fn netrc_explicit_machine_takes_precedence_over_default() {
-    let nrc = netrc(
+    assert_netrc_selects_alice(
       "machine cache.example.com login alice password secret\ndefault login \
        bob password fallback\n",
     );
-    let mut up = upstream("https://cache.example.com");
-    apply_netrc(iter::once(&mut up), &nrc);
-    assert_eq!(up.username, "alice");
-    assert_eq!(up.password.as_deref(), Some("secret"));
   }
 
   #[test]
@@ -739,6 +742,7 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
     let cfg = Config::load(Some(&config_path))?;
 
     assert_eq!(cfg.upstreams[0].password.as_deref(), Some("secret"));
+
     Ok(())
   }
 
@@ -759,6 +763,7 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
     let cfg = Config::load(Some(&config_path))?;
 
     assert_eq!(cfg.upstreams[0].password.as_deref(), Some(" secret "));
+
     Ok(())
   }
 
@@ -780,6 +785,7 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
           .contains("password and password_file are mutually exclusive")
       );
     }
+
     Ok(())
   }
 
@@ -795,6 +801,7 @@ url = "s3://fallback-cache?endpoint=s3.example.com"
     assert!(cfg.cache.nar_hedging.enabled);
     assert_eq!(cfg.cache.nar_hedging.max_inflight, 3);
     assert_eq!(cfg.cache.nar_hedging.delay.0, Duration::from_secs(1));
+
     Ok(())
   }
 
@@ -851,6 +858,7 @@ impl<'de> Deserialize<'de> for HumanDuration {
     let signed: SignedDuration = span
       .to_duration(SpanRelativeTo::days_are_24_hours())
       .map_err(de::Error::custom)?;
+
     signed.try_into().map(Self).map_err(de::Error::custom)
   }
 }
@@ -934,7 +942,7 @@ pub struct UpstreamConfig {
   /// Path to a file containing the HTTP Basic Auth password.
   pub password_file:   Option<String>,
   /// Per-upstream allow/deny path filters evaluated after the narinfo is
-  /// fetched. Deny rules reject immediately; if any allow rules exist,
+  /// fetched. Deny rules reject immediately. If any allow rules exist,
   /// at least one must match.
   pub filters:         Vec<FilterRule>,
   /// Controls how the narinfo `URL:` field is returned to clients.
@@ -953,7 +961,7 @@ pub struct UpstreamConfig {
   /// Whether this upstream publishes CA realisations. When false, build
   /// trace lookups skip it.
   pub realisations:    bool,
-  /// Derived from the scheme of `url` at load time, not set in config.
+  /// Derived from the scheme of `url` at load time.
   #[serde(skip)]
   pub location:        Location,
 }
@@ -1019,6 +1027,7 @@ impl<'de> Deserialize<'de> for FallbackCacheConfig {
         "fallback_cache.on_unavailable has no effect; set it on upstreams",
       ));
     }
+
     let enabled = match table.remove("enabled") {
       Some(value) => bool::deserialize(value).map_err(de::Error::custom)?,
       None => false,
@@ -1034,6 +1043,7 @@ impl<'de> Deserialize<'de> for FallbackCacheConfig {
 
     let upstream =
       UpstreamConfig::deserialize(table).map_err(de::Error::custom)?;
+
     Ok(Self { enabled, upstream })
   }
 }
@@ -1079,6 +1089,7 @@ impl FromStr for ListenAddr {
     if let Some(port) = raw.strip_prefix("localhost:") {
       return port.parse().map(Self::Localhost).map_err(|_| invalid());
     }
+
     raw.parse().map(Self::Socket).map_err(|_| invalid())
   }
 }
@@ -1114,7 +1125,7 @@ pub struct ServerConfig {
   pub listen:          Option<ListenAddr>,
   pub cache_priority:  i32,
   /// Value advertised as `WantMassQuery` in `/nix-cache-info`. When `true`,
-  /// Nix may issue bulk `.narinfo` queries against this cache; disable it to
+  /// Nix may issue bulk `.narinfo` queries against this cache. Disable it to
   /// discourage mass querying of a slow or metered upstream set.
   pub want_mass_query: bool,
   pub read_timeout:    HumanDuration,
@@ -1270,10 +1281,9 @@ impl Default for MeshConfig {
 /// Which address families to use when registering mDNS-discovered peers.
 ///
 /// A discovered service may advertise multiple addresses (IPv4 and IPv6).
-/// This option controls which are registered as upstreams.  `any` (default)
-/// registers all routable addresses and lets the router race them; set `ipv4`
-/// or `ipv6` to restrict to a single family when the upstream server is known
-/// to only listen on one (e.g. nix-serve binds to 0.0.0.0 by default).
+/// The default `any` registers all routable addresses and lets the router
+/// race them. Set `ipv4` or `ipv6` when the upstream listens on only one
+/// address family (e.g. nix-serve binds to 0.0.0.0 by default).
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AddressFamily {
@@ -1461,6 +1471,7 @@ impl Config {
         "at least one upstream is required".to_string(),
       ));
     }
+
     for (i, upstream) in self.upstreams.iter().enumerate() {
       validate_upstream(upstream, &format!("upstream[{i}]"))?;
     }
@@ -1539,6 +1550,7 @@ impl Config {
         "logging.level must not be empty".to_string(),
       ));
     }
+
     self.logging.level.parse::<Targets>().map_err(|err| {
       ConfigError::Validation(format!(
         "logging.level must be a valid tracing filter directive, got {:?}: \
@@ -1556,6 +1568,7 @@ impl Config {
         "mesh.gossip_interval must be positive".to_string(),
       ));
     }
+
     for (i, peer) in self.mesh.peers.iter().enumerate() {
       if peer.addr.is_empty() {
         return Err(ConfigError::Validation(format!(
@@ -1581,6 +1594,7 @@ impl Config {
         ));
       }
     }
+
     Ok(())
   }
 }
@@ -1592,6 +1606,7 @@ fn validate_upstream(
   if upstream.url.is_empty() {
     return Err(ConfigError::Validation(format!("{label}: URL is empty")));
   }
+
   Url::parse(&upstream.url).map_err(|err| {
     ConfigError::Validation(format!(
       "{label}: invalid URL {:?}: {err}",
@@ -1612,6 +1627,7 @@ fn validate_upstream(
       "{label}: password and password_file are mutually exclusive"
     )));
   }
+
   for (j, filter) in upstream.filters.iter().enumerate() {
     if filter.pattern.is_empty() {
       return Err(ConfigError::Validation(format!(
@@ -1619,6 +1635,7 @@ fn validate_upstream(
       )));
     }
   }
+
   Ok(())
 }
 
