@@ -449,25 +449,16 @@ async fn narinfo(
         .inc();
       StatusCode::NOT_FOUND.into_response()
     },
-    Err(
-      err @ (RouterError::UpstreamUnavailable | RouterError::NoCandidates(_)),
-    ) => {
-      // Without any upstreams a fallback miss is final. Otherwise an
-      // unanswered upstream may still have the path.
-      let fallback_miss_is_final = matches!(err, RouterError::NoCandidates(_));
-      if let Some(resp) =
-        try_fallback_narinfo(&state, hash, req, fallback_miss_is_final).await
+    Err(err) => {
+      // A fallback miss is final only when there were no candidates.
+      let no_candidates = matches!(err, RouterError::NoCandidates(_));
+      if (no_candidates || matches!(err, RouterError::UpstreamUnavailable(_)))
+        && let Some(resp) =
+          try_fallback_narinfo(&state, hash, req, no_candidates).await
       {
         return resp;
       }
-      ncro_metrics::get()
-        .narinfo_requests
-        .with_label_values(&["error"])
-        .inc();
-      (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
-    },
-    Err(err) => {
-      tracing::warn!(hash, error = %Report::new(err), "narinfo resolve failed");
+      tracing::warn!(hash, status = 502, error = %Report::new(err), "narinfo resolve failed");
       ncro_metrics::get()
         .narinfo_requests
         .with_label_values(&["error"])
@@ -593,6 +584,8 @@ async fn realisation(
     }
   }
 
+  let confirmed = unanswered.is_empty();
+  state.router.retain_required(&mut unanswered).await;
   if let Some(fallback) = state
     .fallback_cache
     .as_ref()
@@ -622,17 +615,16 @@ async fn realisation(
         }
       },
       Ok(Ok(None)) => misses += 1,
-      Ok(Err(_)) | Err(_) => failed_elsewhere = true,
+      Ok(Err(_)) | Err(_) => unanswered.push(fallback.url.clone()),
     }
   }
 
-  if failed_elsewhere
-    || !state.router.all_skip_when_unavailable(&unanswered).await
-  {
+  if failed_elsewhere || !unanswered.is_empty() {
+    tracing::warn!(path, status = 502, upstreams = ?unanswered, task_failed = failed_elsewhere, "realisation lookup failed");
     return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
   }
 
-  if hop == Hop::Client && misses == asked && unanswered.is_empty() {
+  if hop == Hop::Client && misses == asked && confirmed {
     let _ = state
       .db
       .set_negative(path, state.router.negative_ttl())
@@ -774,7 +766,8 @@ async fn hedged_nar(
   headers: HeaderMap,
   initial: NarCandidate,
   mut candidates: Vec<NarCandidate>,
-) -> Result<Response, NarMiss> {
+  failures: &mut NarFailures,
+) -> Option<Response> {
   let max_inflight = if state.nar_hedging.enabled {
     usize::try_from(state.nar_hedging.max_inflight).unwrap_or(1)
   } else {
@@ -805,16 +798,15 @@ async fn hedged_nar(
     }
   }
   let mut next_hedge = TokioInstant::now() + delay;
-  let mut miss = NarMiss::Absent;
 
   loop {
     if attempts.is_empty() && candidates.is_empty() {
-      return Err(miss);
+      return None;
     }
     tokio::select! {
       result = attempts.join_next(), if !attempts.is_empty() => {
         let Some(Ok((candidate, attempt))) = result else {
-          miss = NarMiss::Unknown;
+          failures.task_failed = true;
           continue;
         };
         match attempt {
@@ -829,10 +821,10 @@ async fn hedged_nar(
               tracing::info!(upstream = candidate.upstream, cancelled, "nar hedge losers cancelled");
             }
             attempts.abort_all();
-            return Ok(response);
+            return Some(response);
           },
           NarAttempt::Missing => {},
-          NarAttempt::Failed => miss = NarMiss::Unknown,
+          NarAttempt::Failed => failures.upstreams.push(candidate.upstream.clone()),
         }
         ncro_metrics::get().nar_hedge_failures.with_label_values(&["unavailable", &candidate.upstream]).inc();
         tracing::debug!(upstream = candidate.upstream, "nar attempt failed");
@@ -1011,7 +1003,7 @@ async fn nar(
     .to_string();
   let store_hash = store_hash_from_canonical_nar_url(&nar_url);
 
-  let mut miss = NarMiss::Absent;
+  let mut failures = NarFailures::default();
   let mut unanswered = Vec::new();
   let mut normal_attempted = false;
   let mut routed_narinfo = None;
@@ -1063,7 +1055,7 @@ async fn nar(
         .map(|c| (c.upstream.clone(), c.path.clone())),
     );
     normal_attempted = true;
-    match hedged_nar(
+    if let Some(resp) = hedged_nar(
       Arc::clone(&state),
       req.method().clone(),
       req.headers().clone(),
@@ -1074,11 +1066,11 @@ async fn nar(
         transfer: NarTransfer::Passthrough,
       },
       candidates,
+      &mut failures,
     )
     .await
     {
-      Ok(resp) => return resp,
-      Err(routed_miss) => miss = routed_miss,
+      return resp;
     }
   }
 
@@ -1120,18 +1112,17 @@ async fn nar(
     if let Some(mut initial) = direct.pop() {
       initial.route = RouteKind::Direct;
       direct.retain(|c| hedge_allowed(&state, &c.upstream));
-      match hedged_nar(
+      if let Some(resp) = hedged_nar(
         Arc::clone(&state),
         req.method().clone(),
         req.headers().clone(),
         initial,
         direct,
+        &mut failures,
       )
       .await
       {
-        Ok(resp) => return resp,
-        Err(NarMiss::Unknown) => miss = NarMiss::Unknown,
-        Err(NarMiss::Absent) => {},
+        return resp;
       }
     }
 
@@ -1166,18 +1157,17 @@ async fn nar(
         if let Some(mut initial) = decompress.pop() {
           initial.route = RouteKind::Direct;
           decompress.retain(|c| hedge_allowed(&state, &c.upstream));
-          match hedged_nar(
+          if let Some(resp) = hedged_nar(
             Arc::clone(&state),
             req.method().clone(),
             req.headers().clone(),
             initial,
             decompress,
+            &mut failures,
           )
           .await
           {
-            Ok(resp) => return resp,
-            Err(NarMiss::Unknown) => miss = NarMiss::Unknown,
-            Err(NarMiss::Absent) => {},
+            return resp;
           }
         }
       }
@@ -1246,13 +1236,16 @@ async fn nar(
     match attempt {
       NarAttempt::Served(resp) => return resp,
       NarAttempt::Missing => {},
-      NarAttempt::Failed => miss = NarMiss::Unknown,
+      NarAttempt::Failed => failures.upstreams.push(fallback.url.clone()),
     }
   }
-  if !state.router.all_skip_when_unavailable(&unanswered).await {
-    miss = NarMiss::Unknown;
+  state.router.retain_required(&mut unanswered).await;
+  failures.upstreams.extend(unanswered);
+  if failures.task_failed || !failures.upstreams.is_empty() {
+    tracing::warn!(nar_url, status = 502, upstreams = ?failures.upstreams, task_failed = failures.task_failed, "NAR download failed");
+    return (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response();
   }
-  miss.into_response()
+  StatusCode::NOT_FOUND.into_response()
 }
 
 /// Queries the fallback cache for a narinfo.
@@ -1380,21 +1373,10 @@ enum NarAttempt {
   Failed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NarMiss {
-  Absent,
-  Unknown,
-}
-
-impl NarMiss {
-  fn into_response(self) -> Response {
-    match self {
-      Self::Absent => StatusCode::NOT_FOUND.into_response(),
-      Self::Unknown => {
-        (StatusCode::BAD_GATEWAY, "upstream unavailable").into_response()
-      },
-    }
-  }
+#[derive(Default)]
+struct NarFailures {
+  upstreams:   Vec<String>,
+  task_failed: bool,
 }
 
 async fn try_nar_upstream(req: NarUpstreamRequest<'_>) -> NarAttempt {
@@ -1494,7 +1476,16 @@ async fn proxy(
     .await;
   match result {
     Ok(Some(resp)) => {
+      if resp.status() == StatusCode::BAD_GATEWAY {
+        tracing::warn!(path, upstream, status = 502, "upstream returned 502");
+      }
       let Some(builder) = response_builder(&resp) else {
+        tracing::warn!(
+          path,
+          upstream,
+          status = 502,
+          "invalid upstream response"
+        );
         return StatusCode::BAD_GATEWAY.into_response();
       };
       let stream = resp.bytes_stream().map_err(io::Error::other);
@@ -1504,7 +1495,7 @@ async fn proxy(
     },
     Ok(None) => StatusCode::NOT_FOUND.into_response(),
     Err(err) => {
-      tracing::warn!(error = %Report::new(err), "upstream request failed");
+      tracing::warn!(path, upstream, status = 502, error = %Report::new(err), "upstream request failed");
       (StatusCode::BAD_GATEWAY, "upstream error").into_response()
     },
   }

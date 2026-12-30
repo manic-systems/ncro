@@ -123,7 +123,8 @@ probes has not answered. `on_unavailable` controls how that affects a miss:
   `"skip"`.
 - `"fail"`: require an answer from this upstream before returning 404. If it
   is unavailable and no other upstream has the path, try `fallback_cache`.
-  If the fallback cannot serve the path, answer 502.
+  If the fallback cannot serve the path, answer 502 and log the unavailable
+  required upstreams at `WARN`.
 
 `on_unavailable` is rejected on `fallback_cache`. CA realisations follow the
 same rules.

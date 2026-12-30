@@ -41,8 +41,8 @@ use tokio::{
 pub enum RouterError {
   #[error("not found in any upstream")]
   NotFound,
-  #[error("all upstreams unavailable")]
-  UpstreamUnavailable,
+  #[error("required upstreams unavailable: {0:?}")]
+  UpstreamUnavailable(Vec<String>),
   #[error("no candidates for {0:?}")]
   NoCandidates(String),
   #[error("narinfo signature verification failed")]
@@ -497,20 +497,15 @@ impl Router {
     }
   }
 
-  /// Checks whether every URL in `unanswered` has `on_unavailable = "skip"`,
-  /// including unregistered upstreams such as discovered peers.
-  ///
-  /// # Returns
-  ///
-  /// `true` if all unanswered upstreams may be skipped on a miss.
-  pub async fn all_skip_when_unavailable(&self, unanswered: &[String]) -> bool {
+  /// Keep only upstreams that block a definitive miss. Discovered peers
+  /// have no settings and are always optional.
+  pub async fn retain_required(&self, unanswered: &mut Vec<String>) {
     let settings = self.inner.upstream_settings.read().await;
-    unanswered.iter().all(|url| {
+    unanswered.retain(|url| {
       settings
         .get(url)
-        .map_or(OnUnavailable::Skip, |s| s.on_unavailable)
-        == OnUnavailable::Skip
-    })
+        .is_some_and(|s| s.on_unavailable == OnUnavailable::Fail)
+    });
   }
 
   /// How long a confirmed miss is remembered.
@@ -807,14 +802,14 @@ impl Router {
       }
     }
     if groups.is_empty() {
-      return self.decide_miss(&unanswered, 0).await;
+      return self.decide_miss(unanswered, 0).await;
     }
     let _race_permit = if hop == Hop::Client {
       let wait_start = Instant::now();
       let permit = Arc::clone(&self.inner.race_semaphore)
         .acquire_owned()
         .await
-        .map_err(|_| RouterError::UpstreamUnavailable)?;
+        .map_err(|_| RouterError::UpstreamUnavailable(Vec::new()))?;
       ncro_metrics::get()
         .narinfo_race_wait_seconds
         .with_label_values(&["global"])
@@ -865,23 +860,30 @@ impl Router {
         }
       }
     }
-    self.decide_miss(&unanswered, attempts_total).await
+    self.decide_miss(unanswered, attempts_total).await
   }
 
   async fn decide_miss(
     &self,
-    unanswered: &[String],
+    mut unanswered: Vec<String>,
     attempts: u32,
   ) -> Result<RaceOutcome, RouterError> {
+    let confirmed = unanswered.is_empty();
+    if !confirmed {
+      self.retain_required(&mut unanswered).await;
+    }
     let (outcome, label) = if unanswered.is_empty() {
-      (Ok(RaceOutcome::NotFound { confirmed: true }), "not_found")
-    } else if self.all_skip_when_unavailable(unanswered).await {
-      (
-        Ok(RaceOutcome::NotFound { confirmed: false }),
-        "not_found_unconfirmed",
-      )
+      let label = if confirmed {
+        "not_found"
+      } else {
+        "not_found_unconfirmed"
+      };
+      (Ok(RaceOutcome::NotFound { confirmed }), label)
     } else {
-      (Err(RouterError::UpstreamUnavailable), "unavailable")
+      (
+        Err(RouterError::UpstreamUnavailable(unanswered)),
+        "unavailable",
+      )
     };
     ncro_metrics::get()
       .narinfo_upstream_attempts_per_resolve
@@ -2473,7 +2475,7 @@ mod tests {
 
     let (result, elapsed) =
       timed_resolve(&router, "hash0", slice::from_ref(&dead.url)).await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < FAST, "cooled-down cached route took {elapsed:?}");
     assert_eq!(dead.requests(), 0);
   }
@@ -2522,11 +2524,11 @@ mod tests {
     let candidates = [dead.url.clone()];
 
     let (first, _) = timed_resolve(&router, "hash0", &candidates).await;
-    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable(_))));
     assert!(router.in_cooldown(&dead.url));
 
     let (second, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
-    assert!(matches!(second, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(second, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < FAST, "cooled-down race took {elapsed:?}");
     assert_eq!(dead.requests(), 1);
   }
@@ -2543,12 +2545,12 @@ mod tests {
     let candidates = [dead.url.clone()];
 
     let (first, elapsed) = timed_resolve(&router, "hash0", &candidates).await;
-    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < Duration::from_secs(2), "race took {elapsed:?}");
     assert!(router.in_cooldown(&dead.url));
 
     let (second, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
-    assert!(matches!(second, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(second, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < FAST, "cooled-down race took {elapsed:?}");
   }
 
@@ -2562,7 +2564,7 @@ mod tests {
     let candidates = [upstream.url.clone()];
 
     let (first, _) = timed_resolve(&router, "hash0", &candidates).await;
-    assert!(matches!(first, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(first, Err(RouterError::UpstreamUnavailable(_))));
 
     upstream.set_mode(MockMode::Present);
     sleep(Duration::from_millis(150)).await;
@@ -2571,7 +2573,7 @@ mod tests {
       timed_resolve(&router, "hash1", &candidates).await;
     assert!(matches!(
       during_probe,
-      Err(RouterError::UpstreamUnavailable)
+      Err(RouterError::UpstreamUnavailable(_))
     ));
     assert!(elapsed < FAST, "half-open request took {elapsed:?}");
 
@@ -2594,14 +2596,14 @@ mod tests {
 
     sleep(Duration::from_millis(400)).await;
     let (probing, elapsed) = timed_resolve(&router, "hash1", &candidates).await;
-    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < FAST, "half-open request took {elapsed:?}");
     eventually(|| dead.requests() == 2).await;
 
     // The probe times out after 300ms and starts a new 300ms cooldown.
     sleep(Duration::from_millis(350)).await;
     let (cooling, elapsed) = timed_resolve(&router, "hash2", &candidates).await;
-    assert!(matches!(cooling, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(cooling, Err(RouterError::UpstreamUnavailable(_))));
     assert!(elapsed < FAST, "cooled-down request took {elapsed:?}");
     assert_eq!(dead.requests(), 2);
 
@@ -2636,7 +2638,7 @@ mod tests {
     while let Some(result) = requests.join_next().await {
       assert!(matches!(
         result.unwrap(),
-        Err(RouterError::UpstreamUnavailable)
+        Err(RouterError::UpstreamUnavailable(_))
       ));
     }
     let elapsed = start.elapsed();
@@ -2669,13 +2671,13 @@ mod tests {
     let candidates = [missing.url.clone(), flaky.url.clone()];
 
     let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!miss_remembered(&router, "hash0").await);
 
     flaky.set_mode(MockMode::Present);
     sleep(Duration::from_millis(150)).await;
     let (probing, _) = timed_resolve(&router, "hash0", &candidates).await;
-    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(probing, Err(RouterError::UpstreamUnavailable(_))));
     eventually(|| !router.in_cooldown(&flaky.url)).await;
 
     let (result, _) = timed_resolve(&router, "hash0", &candidates).await;
@@ -2696,7 +2698,7 @@ mod tests {
     let (result, _) =
       timed_resolve(&router, "hash0", &[missing.url.clone(), cold.url.clone()])
         .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!miss_remembered(&router, "hash0").await);
   }
 
@@ -2716,7 +2718,7 @@ mod tests {
 
     let (result, _) =
       timed_resolve(&router, "hash0", &[failing, missing.url.clone()]).await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!miss_remembered(&router, "hash0").await);
   }
 
@@ -2795,7 +2797,7 @@ mod tests {
     let (result, _) =
       timed_resolve(&router, "hash0", &[missing.url.clone(), down.url.clone()])
         .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!miss_remembered(&router, "hash0").await);
     assert_eq!(down.requests(), 0, "a down upstream is not raced");
   }
@@ -2815,7 +2817,7 @@ mod tests {
       erroring.url.clone(),
     ])
     .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!router.in_cooldown(&erroring.url));
   }
 
@@ -2848,7 +2850,7 @@ mod tests {
     let (result, _) =
       timed_resolve(&router, "hash0", &[failing.clone(), missing.url.clone()])
         .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert!(!router.in_cooldown(&failing));
   }
 
@@ -2975,7 +2977,7 @@ mod tests {
       erroring.url.clone(),
     ])
     .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(result, Err(RouterError::UpstreamUnavailable(_))));
     assert_eq!(missing.requests(), 1, "a 404 is final");
     assert_eq!(erroring.requests(), 1, "a failed upstream is not retried");
   }
@@ -3004,7 +3006,7 @@ mod tests {
     let (missed, _) =
       timed_resolve(&router, "hash0", &[dead.url.clone(), missing.url.clone()])
         .await;
-    assert!(matches!(missed, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(missed, Err(RouterError::UpstreamUnavailable(_))));
 
     let (found, _) =
       timed_resolve(&router, "hash1", &[dead.url.clone(), present.url.clone()])
@@ -3031,7 +3033,10 @@ mod tests {
     let unanswered = router
       .resolve("hash1", &[missing.url.clone(), dead.url.clone()], Hop::Peer)
       .await;
-    assert!(matches!(unanswered, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(
+      unanswered,
+      Err(RouterError::UpstreamUnavailable(_))
+    ));
 
     let requests = missing.requests();
     let peer_of_peer = router
@@ -3091,6 +3096,9 @@ mod tests {
       optional.url.clone(),
     ])
     .await;
-    assert!(matches!(result, Err(RouterError::UpstreamUnavailable)));
+    assert!(matches!(
+      result,
+      Err(RouterError::UpstreamUnavailable(urls)) if urls == [required.url]
+    ));
   }
 }
