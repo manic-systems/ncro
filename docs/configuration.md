@@ -3,7 +3,7 @@
 [`config.example.toml`]: ../config.example.toml
 
 ncro reads TOML from the file passed with `--config`. In a configuration file,
-`[[upstreams]]` must contain at least one entry; every other section and setting
+`[[upstreams]]` must contain at least one entry. Every other section and setting
 is optional and uses the defaults below. With no configuration file, ncro
 listens on `localhost:8080` and uses `https://cache.nixos.org` as its only
 upstream.
@@ -30,7 +30,7 @@ db_path = "/var/lib/ncro/routes.db"
 [installation guide]: ./install.md
 
 At least one `[[upstreams]]` entry is required. Configure the corresponding
-public keys in Nix's `trusted-public-keys`; the NixOS module can add configured
+public keys in Nix's `trusted-public-keys`. The NixOS module can add configured
 upstream keys automatically. The [installation guide] shows both NixOS and
 non-NixOS setups.
 
@@ -61,7 +61,7 @@ capabilities advertised at `/nix-cache-info`.
 | `listen`          | `"localhost:8080"` | TCP address to bind. `localhost:PORT` binds `127.0.0.1` and `::1`, `:PORT` binds every interface over IPv4 and IPv6, and `IP:PORT` binds that address. |
 | `read_timeout`    | `"30s"`            | Maximum time spent reading a client request body.                                                                                                      |
 | `write_timeout`   | `"30s"`            | Maximum time allowed to write a response body to a client.                                                                                             |
-| `cache_priority`  | `30`               | Positive `Priority` advertised to Nix; lower values are preferred by Nix when it compares caches.                                                      |
+| `cache_priority`  | `30`               | Positive `Priority` advertised to Nix. Nix prefers caches with lower values.                                                                           |
 | `want_mass_query` | `true`             | Advertise `WantMassQuery: 1`. Set false to discourage Nix from making bulk narinfo queries.                                                            |
 
 <!--markdownlint-enable MD013-->
@@ -75,7 +75,7 @@ Each `[[upstreams]]` entry is a normal routing candidate. ncro races eligible
 upstreams for narinfo requests, learns latency, and caches the winner's route.
 For NAR requests it uses the recorded route and retries another upstream when
 necessary. Lower `priority` wins only when latency is within the router's 10%
-tie window; it is not a strict ordering mechanism.
+tie window.
 
 ```toml
 [[upstreams]]
@@ -88,22 +88,22 @@ nar_timeout = "60s"
 
 <!--markdownlint-disable MD013-->
 
-| Key               | Default               | Meaning                                                                                                                                           |
-| ----------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `url`             | required              | Base HTTP(S) cache URL or a Nix-style `s3://` URL.                                                                                                |
-| `priority`        | `0`                   | Latency-tie preference; lower is preferred.                                                                                                       |
-| `public_key`      | empty                 | One accepted Nix narinfo signing key. Empty disables signature verification unless `public_keys` is set.                                          |
-| `public_keys`     | `[]`                  | Additional accepted signing keys. Use this for pull-through caches that can return narinfos signed by multiple origins.                           |
-| `username`        | empty                 | HTTP Basic Auth username. An empty username disables configured Basic Auth.                                                                       |
-| `password`        | unset                 | HTTP Basic Auth password. Mutually exclusive with `password_file`.                                                                                |
-| `password_file`   | unset                 | File containing the HTTP Basic Auth password. One trailing newline is removed.                                                                    |
-| `narinfo_timeout` | `"5s"`                | Timeout for this upstream's narinfo HEAD race and GET fetches.                                                                                    |
-| `on_unavailable`  | `"skip"`              | What a narinfo miss means while this upstream is unreachable, described below.                                                                    |
-| `nar_timeout`     | `server.read_timeout` | Time allowed to receive successful NAR response headers and the first body chunk. Streaming continues after this deadline.                        |
-| `allow_hedging`   | `true`                | Permit this upstream to be launched as an additional NAR hedge. Set false for metered or residential sources; it may still be the initial source. |
-| `realisations`    | `true`                | Whether this upstream publishes CA realisations. Set false for caches without them, so build trace lookups skip it.                               |
-| `nar_url_mode`    | `"to_self"`           | How the narinfo `URL:` field is returned; described below.                                                                                        |
-| `filters`         | `[]`                  | Narinfo path filters, described below.                                                                                                            |
+| Key               | Default               | Meaning                                                                                                                       |
+| ----------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `url`             | required              | Base HTTP(S) cache URL or a Nix-style `s3://` URL.                                                                            |
+| `priority`        | `0`                   | Lower values win latency ties.                                                                                                |
+| `public_key`      | empty                 | One accepted Nix narinfo signing key. Empty disables signature verification unless `public_keys` is set.                      |
+| `public_keys`     | `[]`                  | Additional accepted signing keys. Use this for pull-through caches that can return narinfos signed by multiple origins.       |
+| `username`        | empty                 | HTTP Basic Auth username. An empty username disables configured Basic Auth.                                                   |
+| `password`        | unset                 | HTTP Basic Auth password. Mutually exclusive with `password_file`.                                                            |
+| `password_file`   | unset                 | File containing the HTTP Basic Auth password. One trailing newline is removed.                                                |
+| `narinfo_timeout` | `"5s"`                | Timeout for this upstream's narinfo HEAD race and GET fetches.                                                                |
+| `on_unavailable`  | `"skip"`              | What a narinfo miss means while this upstream is unreachable, described below.                                                |
+| `nar_timeout`     | `server.read_timeout` | Time allowed to receive successful NAR response headers and the first body chunk. Streaming continues after this deadline.    |
+| `allow_hedging`   | `true`                | Allow this upstream as a NAR hedge. Set false for metered or residential sources. They can still serve as the initial source. |
+| `realisations`    | `true`                | Whether this upstream publishes CA realisations. Set false for caches without them, so build trace lookups skip it.           |
+| `nar_url_mode`    | `"to_self"`           | How ncro returns the narinfo `URL:` field, described below.                                                                   |
+| `filters`         | `[]`                  | Narinfo path filters, described below.                                                                                        |
 
 <!--markdownlint-enable MD013-->
 
@@ -118,13 +118,12 @@ an error status other than 404/403/410, is in
 [cooldown](#route-cache-and-request-concurrency), or is marked down by health
 probes has not answered. `on_unavailable` controls how that affects a miss:
 
-- `"skip"` (default): decide the miss from the remaining upstreams. If none
-  has the path, answer 404. [Discovered](#discovery) upstreams always use
-  `"skip"`.
-- `"fail"`: require an answer from this upstream before returning 404. If it
-  is unavailable and no other upstream has the path, try `fallback_cache`.
-  If the fallback cannot serve the path, answer 502 and log the unavailable
-  required upstreams at `WARN`.
+- `"skip"` (default): decide the miss from the remaining upstreams. If none has
+  the path, answer 404. [Discovered](#discovery) upstreams always use `"skip"`.
+- `"fail"`: require an answer from this upstream before returning 404. If it is
+  unavailable and no other upstream has the path, try `fallback_cache`. If the
+  fallback cannot serve the path, answer 502 and log the unavailable required
+  upstreams at `WARN`.
 
 `on_unavailable` is rejected on `fallback_cache`. CA realisations follow the
 same rules.
@@ -144,7 +143,7 @@ A 502 causes Nix to retry and then back off from ncro, failing the build unless
 | Value           | Behavior                                                                                                     |
 | --------------- | ------------------------------------------------------------------------------------------------------------ |
 | `"to_self"`     | Default. Rewrite the URL to ncro's canonical `nar/<store-hash>` path, so NAR traffic continues through ncro. |
-| `"to_upstream"` | Rewrite it to an absolute URL at the selected upstream; NAR traffic bypasses ncro.                           |
+| `"to_upstream"` | Rewrite it to an absolute URL at the selected upstream. NAR traffic bypasses ncro.                           |
 | `"keep"`        | Return the upstream's URL unchanged.                                                                         |
 
 <!--markdownlint-enable MD013-->
@@ -187,12 +186,12 @@ when ncro should send Basic Auth on probes, narinfo requests, and NAR requests.
 Prefer `password_file` for secrets.
 
 If those fields are empty, ncro also consults a netrc file: `NETRC` if set, or
-`~/.netrc` otherwise. The `machine` name must match the upstream hostname; a
-`default` entry is used when no machine entry matches. Explicit configuration
+`~/.netrc` otherwise. The `machine` name must match the upstream hostname. If no
+machine entry matches, ncro uses the `default` entry. Explicit configuration
 credentials take precedence over netrc credentials. S3 upstreams do not use
-Basic Auth or netrc. ncro refuses to start when the file `NETRC` names cannot be
-read or parsed, so a wrong path or permission shows up at startup instead of as
-failed authentication later. A broken `~/.netrc` is skipped with a warning.
+Basic Auth or netrc. If ncro cannot read or parse the file named by `NETRC`, it
+reports the error at startup and exits. A broken `~/.netrc` is skipped with a
+warning.
 
 ### S3 upstreams
 
@@ -222,8 +221,8 @@ or task identity. `username` and `password` do not apply to S3.
 
 ## Route cache and request concurrency
 
-`[cache]` stores routing metadata in SQLite; ncro never stores NAR bodies on
-disk.
+`[cache]` stores routing metadata in SQLite. ncro streams NAR bodies without
+writing them to disk.
 
 <!--markdownlint-disable MD013-->
 
@@ -253,11 +252,11 @@ disk.
 
 An upstream enters cooldown when a narinfo request to it fails at the network
 level, is still unanswered when the race ends, or is answered with 429 or 503.
-Other error statuses fail only that request. When the cooldown expires, a
-single background `HEAD /nix-cache-info` tests the upstream. It rejoins races
-once that request gets any answer other than 429 or 503, and otherwise starts a
-new cooldown. Requests never wait on an upstream in cooldown. If every upstream
-is cooling down, ncro returns 404 by default. If any is configured with
+Other error statuses fail only that request. When the cooldown expires, a single
+background `HEAD /nix-cache-info` tests the upstream. It rejoins races once that
+request gets any answer other than 429 or 503, and otherwise starts a new
+cooldown. Requests skip upstreams in cooldown. If every upstream is cooling
+down, ncro returns 404 by default. If any is configured with
 `on_unavailable = "fail"`, ncro tries the fallback cache or returns 502.
 
 ### NAR hedging
@@ -266,15 +265,15 @@ is cooling down, ncro returns 404 by default. If any is configured with
 delivered successful headers and a first body chunk. It is enabled by default. A
 winner is streamed immediately after that first chunk and all loser requests are
 cancelled. `HEAD` NAR requests race all eligible normal upstreams immediately.
-The fallback cache is never a hedge candidate.
+Hedging excludes the fallback cache.
 
 <!--markdownlint-disable MD013-->
 
-| Key            | Default | Meaning                                                                                          |
-| -------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `enabled`      | `true`  | Enable delayed NAR hedging.                                                                      |
-| `delay`        | `"1s"`  | Delay before each additional candidate is started. Must be positive.                             |
-| `max_inflight` | `2`     | Maximum overlapping normal-source NAR attempts. `1` disables overlap; values must be at least 1. |
+| Key            | Default | Meaning                                                                                    |
+| -------------- | ------- | ------------------------------------------------------------------------------------------ |
+| `enabled`      | `true`  | Enable delayed NAR hedging.                                                                |
+| `delay`        | `"1s"`  | Delay before each additional candidate is started. Must be positive.                       |
+| `max_inflight` | `2`     | Maximum overlapping normal-source NAR attempts. The minimum value of `1` disables overlap. |
 
 <!--markdownlint-enable MD013-->
 
@@ -295,11 +294,10 @@ public_key = "cache.nixos.org-1:..."
 ```
 
 It accepts the same connection, signing-key, authentication, and S3 fields as an
-upstream. It is intentionally _not_ a normal routing candidate: ncro does not
-health probe it, apply priority, discovery, cooldowns, or filters to it, or
-persist a successful fallback narinfo as a route winner. Use a regular
-`[[upstreams]]` entry instead when the cache should participate in normal
-routing.
+upstream. The fallback cache sits outside normal routing. ncro skips health
+probes, priority, discovery, cooldowns, and filters for this cache. It records
+route winners only for normal upstreams. Use a regular `[[upstreams]]` entry
+instead when the cache should participate in normal routing.
 
 ## Discovery
 
@@ -358,7 +356,7 @@ local clock, so keep clocks in sync across nodes with something like `chrony` or
 Builders that serve their stores to each other should run
 `ncro --config <path> --announce-built $OUT_PATHS || true` as a Nix
 `post-build-hook`. It tells peers to drop their cached miss for each built path,
-so they find it on the builder instead of building it again.
+so they can fetch it from the builder and avoid a duplicate build.
 
 ## Logging and response provenance
 
@@ -385,6 +383,6 @@ Successful narinfo and NAR responses also include diagnostic headers:
 
 <!--markdownlint-enable MD013-->
 
-These headers do not change the substituter URL Nix displays; it continues to
-show ncro's configured URL. They disclose the upstream hostname to clients, so
-do not expose ncro to untrusted clients if that is sensitive.
+Nix still displays ncro's configured URL as the substituter. These headers
+disclose the upstream hostname to clients. If the hostname is sensitive,
+restrict access to ncro to trusted clients.
